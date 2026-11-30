@@ -1,7 +1,4 @@
 import type * as PlatformError from 'effect/PlatformError'
-import type * as Redacted from 'effect/Redacted'
-
-import * as NodeOs from 'node:os'
 
 import { getAgentDir } from '@earendil-works/pi-coding-agent'
 import * as Arr from 'effect/Array'
@@ -20,6 +17,7 @@ import * as ChildProcess from 'effect/process/ChildProcess'
 import * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
 import * as Random from 'effect/Random'
 import * as Rec from 'effect/Record'
+import * as Redacted from 'effect/Redacted'
 import * as Schema from 'effect/Schema'
 import * as Semaphore from 'effect/Semaphore'
 import * as Stream from 'effect/Stream'
@@ -36,49 +34,22 @@ export class RunError extends Schema.TaggedError<
 
 const fail = (message: string) => Effect.fail(RunError.make({ message }))
 
-const Settings = Config.all({
-  stateRoot: Config.String('AMP_ORB_STATE_DIR').pipe(
-    Config.withDefault(`${NodeOs.homedir()}/.local/state/amp-runs`),
-  ),
-  accountsFile: Config.String('AMP_ORB_ACCOUNTS_FILE').pipe(
-    Config.withDefault(`${getAgentDir()}/ampctl.json`),
-  ),
-  ampBin: Config.String('AMP_CLI_PATH').pipe(Config.withDefault('amp')),
-})
-
 const AccountProfile = Schema.Struct({
-  apiKey: Schema.optionalKey(Schema.String.pipe(Schema.RedactedFromValue)),
-  apiKeyEnv: Schema.optionalKey(Schema.String),
-  url: Schema.optionalKey(Schema.String),
-  defaultProject: Schema.optionalKey(Schema.String),
-  visibility: Schema.optionalKey(
-    Schema.Literals(['private', 'unlisted', 'workspace', 'group']),
-  ),
-  settingsFile: Schema.optionalKey(Schema.String),
+  apiKey: Schema.NonEmptyString,
 })
-type AccountProfile = typeof AccountProfile.Type
 
 const AccountsFile = Schema.Struct({
-  default: Schema.optionalKey(Schema.String),
   accounts: Schema.Record(Schema.String, AccountProfile),
 })
-const noAccounts: typeof AccountsFile.Type = { accounts: {} }
-const decodeAccounts = Schema.decodeUnknownOption(
+const decodeAccounts = Schema.decodeUnknownEffect(
   Schema.fromJsonString(AccountsFile),
+  { onExcessProperty: 'error', errors: 'all' },
 )
 
-const keyOf = (profile: AccountProfile) => {
-  if (profile.apiKey !== undefined) {
-    return Effect.succeedSome(profile.apiKey)
-  }
-  if (profile.apiKeyEnv === undefined) {
-    return Effect.succeedNone
-  }
-  return Config.Redacted(profile.apiKeyEnv).pipe(
-    Config.option,
-    Effect.orElseSucceed(() => Option.none()),
-  )
-}
+const ProjectList = Schema.Struct({
+  namespace: Schema.String,
+  name: Schema.String,
+}).pipe(Schema.Array, Schema.fromJsonString)
 
 const RunMeta = Schema.Struct({
   runId: Schema.String,
@@ -164,14 +135,19 @@ const isGroupAlive = (pgid: number) =>
 
 export interface StartParams {
   readonly prompt: string
-  readonly account?: string | undefined
+  readonly account: string
+  readonly visibility?:
+    | 'private'
+    | 'unlisted'
+    | 'workspace'
+    | 'group'
+    | undefined
   readonly project?: string | undefined
   readonly orbSize?: string | undefined
   readonly model?: string | undefined
   readonly mode?: string | undefined
   readonly effort?: string | undefined
   readonly features?: string | undefined
-  readonly visibility?: string | undefined
   readonly title?: string | undefined
   readonly labels?: ReadonlyArray<string> | undefined
   readonly attach?: ReadonlyArray<string> | undefined
@@ -182,7 +158,11 @@ const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
   const path = yield* Path.Path
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
-  const settings = yield* Settings
+  const agentDir = yield* Config.String('PI_CODING_AGENT_DIR').pipe(
+    Config.withDefault(getAgentDir()),
+  )
+  const accountsFile = path.join(agentDir, 'ampctl', 'settings.json')
+  const stateRoot = path.join(agentDir, 'ampctl', 'runs')
   const supervisorPath = yield* path.fromFileUrl(
     new URL('supervisor.mjs', import.meta.url),
   )
@@ -191,7 +171,7 @@ const make = Effect.gen(function* () {
   const locks = new Map<string, Semaphore.Semaphore>()
 
   const runDir = (runId: string) =>
-    knownDirs.get(runId) ?? path.join(settings.stateRoot, runId)
+    knownDirs.get(runId) ?? path.join(stateRoot, runId)
 
   const readText = (file: string) => absent(fs.readFileString(file))
 
@@ -214,69 +194,99 @@ const make = Effect.gen(function* () {
       ),
     )
 
-  const loadAccounts = readText(settings.accountsFile).pipe(
-    Effect.map((text) =>
-      Fn.pipe(
-        text,
-        Option.flatMap(decodeAccounts),
-        Option.getOrElse(() => noAccounts),
+  const loadAccounts = Effect.gen(function* () {
+    const file = accountsFile
+    const text = yield* readText(file)
+    if (Option.isNone(text)) {
+      return yield* fail(`No Amp accounts: ${file} does not exist.`)
+    }
+    return yield* decodeAccounts(text.value).pipe(
+      Effect.mapError((error) =>
+        RunError.make({ message: `Invalid ${file}: ${error.message}` }),
       ),
-    ),
-  )
-
-  const resolveAccount = Effect.fnUntraced(function* (
-    requested: string | undefined,
-  ) {
-    const accounts = yield* loadAccounts
-    const configured = Rec.keys(accounts.accounts)
-    if (
-      requested !== undefined &&
-      !Rec.has(accounts.accounts, requested) &&
-      Arr.isArrayNonEmpty(configured)
-    ) {
-      return yield* fail(
-        `Unknown Amp account "${requested}". Configured: ${Arr.join(configured, ', ')}`,
-      )
-    }
-    const name = requested ?? accounts.default ?? 'default'
-    const profile = Option.getOrElse(
-      Rec.get(accounts.accounts, name),
-      (): AccountProfile => ({}),
     )
-    const key = yield* keyOf(profile)
-    const env: Record<string, string | Redacted.Redacted> = {}
-    if (Option.isSome(key)) {
-      env['AMP_API_KEY'] = key.value
-    }
-    if (profile.url !== undefined) {
-      env['AMP_URL'] = profile.url
-    }
-    if (profile.settingsFile !== undefined) {
-      env['AMP_SETTINGS_FILE'] = profile.settingsFile
-    }
-    return { name, profile, env }
   })
 
-  const listAccounts = Effect.gen(function* () {
+  const resolveAccount = Effect.fnUntraced(function* (name: string) {
+    const accounts = yield* loadAccounts
+    const configured = Rec.keys(accounts.accounts)
+    const found = Rec.get(accounts.accounts, name)
+    if (Option.isNone(found)) {
+      return yield* fail(
+        `Unknown Amp account "${name}". Configured: ${Arr.isArrayNonEmpty(configured) ? Arr.join(configured, ', ') : 'none'}.`,
+      )
+    }
+    const env: Record<string, string | Redacted.Redacted> = {
+      AMP_API_KEY: Redacted.make(found.value.apiKey),
+    }
+    return { name, env }
+  })
+
+  const ampCli = Effect.fnUntraced(function* (
+    env: Record<string, string | Redacted.Redacted>,
+    args: ReadonlyArray<string>,
+    cwd: string,
+  ) {
+    const command = `amp ${Arr.join(args, ' ')}`
+    const done = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const handle = yield* spawner.spawn(
+          ChildProcess.make('amp', args, {
+            cwd,
+            env,
+            extendEnv: true,
+            stdin: 'ignore',
+          }),
+        )
+        const [stdout, stderr, code] = yield* Effect.all(
+          [
+            handle.stdout.pipe(Stream.decodeText, Stream.mkString),
+            handle.stderr.pipe(Stream.decodeText, Stream.mkString),
+            handle.exitCode,
+          ],
+          { concurrency: 3 },
+        )
+        return { stdout, stderr: Str.trim(stderr), code }
+      }),
+    ).pipe(
+      Effect.timeout(Duration.seconds(30)),
+      Effect.mapError((error) =>
+        RunError.make({ message: `${command}: ${error.message}` }),
+      ),
+    )
+    if (done.code !== 0) {
+      return yield* fail(
+        `${command} failed: ${Str.isNonEmpty(done.stderr) ? done.stderr : `exit ${done.code}`}`,
+      )
+    }
+    return done.stdout
+  })
+
+  const listProjects = Effect.fnUntraced(function* (name: string, cwd: string) {
+    const account = yield* resolveAccount(name)
+    const text = yield* ampCli(account.env, ['projects', 'list', '--json'], cwd)
+    const projects = yield* Schema.decodeEffect(ProjectList)(text).pipe(
+      Effect.mapError((error) =>
+        RunError.make({
+          message: `Unreadable project list for ${name}: ${error.message}`,
+        }),
+      ),
+    )
+    return Arr.map(
+      projects,
+      (project) => `${project.namespace}/${project.name}`,
+    )
+  })
+
+  const listAccounts = Effect.fnUntraced(function* (cwd: string) {
     const accounts = yield* loadAccounts
     const listed = yield* Effect.forEach(
       Rec.toEntries(accounts.accounts),
-      ([name, profile]) =>
-        Effect.map(keyOf(profile), (key) => ({
-          name,
-          isDefault: name === accounts.default,
-          url: profile.url ?? null,
-          defaultProject: profile.defaultProject ?? null,
-          visibility: profile.visibility ?? null,
-          hasKey: Option.isSome(key),
-        })),
-      { concurrency: 1 },
+      ([name]) =>
+        Effect.map(listProjects(name, cwd), (projects) => ({ name, projects })),
+      { concurrency: 4 },
     )
-    return {
-      configPath: settings.accountsFile,
-      defaultAccount: accounts.default ?? null,
-      accounts: listed,
-    }
+    return { configPath: accountsFile, accounts: listed }
   })
 
   const ageMs = Effect.fnUntraced(
@@ -492,7 +502,7 @@ const make = Effect.gen(function* () {
       .spawn(
         ChildProcess.make(
           process.execPath,
-          [supervisorPath, attemptDir, settings.ampBin, ...options.args],
+          [supervisorPath, attemptDir, 'amp', ...options.args],
           {
             cwd: options.cwd,
             env,
@@ -521,11 +531,13 @@ const make = Effect.gen(function* () {
     sender: string,
   ) {
     const account = yield* resolveAccount(params.account)
+    const project = params.project
+    if (project !== undefined) {
+      yield* ampCli(account.env, ['projects', 'get', project, '--json'], cwd)
+    }
     const millis = yield* Clock.currentTimeMillis
     const suffix = yield* Random.nextIntBetween(0, 0xff_ff_ff)
     const runId = `orb_${millis.toString(36)}_${Fn.pipe(suffix.toString(16), Str.padStart(6, '0'))}`
-    const project = params.project ?? account.profile.defaultProject
-    const visibility = params.visibility ?? account.profile.visibility
     const flags: ReadonlyArray<readonly [string, string | undefined]> = [
       ['--project', project],
       ['--orb-size', params.orbSize],
@@ -533,7 +545,7 @@ const make = Effect.gen(function* () {
       ['--mode', params.mode],
       ['--effort', params.effort],
       ['--features', params.features],
-      ['--visibility', visibility],
+      ['--visibility', params.visibility],
       ['--title', params.title],
     ]
     const args = [
@@ -547,9 +559,12 @@ const make = Effect.gen(function* () {
       ...Arr.flatMap(params.attach ?? [], (file) => ['--attach', file]),
     ]
 
-    const dir = path.join(settings.stateRoot, runId)
+    const dir = path.join(stateRoot, runId)
     yield* fs.makeDirectory(dir, { recursive: true, mode: 0o700 })
-    yield* writeMeta(dir, { runId, account: account.name })
+    yield* writeMeta(dir, {
+      runId,
+      account: account.name,
+    })
     knownDirs.set(runId, dir)
     const attemptDir = yield* launchAttempt({
       runId,
@@ -592,27 +607,11 @@ const make = Effect.gen(function* () {
         if (view.meta.threadId === undefined) {
           yield* writeMeta(view.dir, { ...view.meta, threadId })
         }
-        const unarchived = yield* spawner
-          .exitCode(
-            ChildProcess.make(
-              settings.ampBin,
-              ['threads', 'archive', threadId, '--unarchive'],
-              { cwd, env: account.env, extendEnv: true },
-            ),
-          )
-          .pipe(
-            Effect.timeout(Duration.seconds(30)),
-            Effect.mapError((error) =>
-              RunError.make({
-                message: `Could not unarchive ${threadId}: ${error.message}`,
-              }),
-            ),
-          )
-        if (unarchived !== 0) {
-          return yield* fail(
-            `Could not unarchive ${threadId}: amp exited ${unarchived}.`,
-          )
-        }
+        yield* ampCli(
+          account.env,
+          ['threads', 'archive', threadId, '--unarchive'],
+          cwd,
+        )
         const attemptDir = yield* launchAttempt({
           runId,
           dir: view.dir,

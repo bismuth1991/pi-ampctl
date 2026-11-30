@@ -9,6 +9,28 @@ const alive = path.join(ctl, `alive-${process.pid}`)
 const args = process.argv.slice(2)
 const archived = (id) => path.join(ctl, `archived-${id}`)
 
+const PROJECTS = {
+  'personal-key': [{ namespace: 'me', name: 'notes' }],
+  'ws-key': [{ namespace: 'team', name: 'app' }],
+}
+
+if (args[0] === 'projects') {
+  const visible = PROJECTS[process.env.AMP_API_KEY] ?? []
+  if (args[1] === 'list') {
+    process.stdout.write(JSON.stringify(visible))
+    process.exit(0)
+  }
+  const found = visible.find((p) => `${p.namespace}/${p.name}` === args[2])
+  if (found === undefined) {
+    process.stderr.write(
+      `Error: No accessible Amp project matches "${args[2]}"\n`,
+    )
+    process.exit(1)
+  }
+  process.stdout.write(JSON.stringify(found))
+  process.exit(0)
+}
+
 if (args[0] === 'threads' && args[1] === 'archive') {
   if (args.includes('--unarchive')) {
     fs.rmSync(archived(args[2]), { force: true })
@@ -27,7 +49,10 @@ if (continued && fs.existsSync(archived(threadId))) {
   process.exit(1)
 }
 
-fs.writeFileSync(alive, JSON.stringify(args))
+fs.writeFileSync(
+  alive,
+  JSON.stringify({ args, key: process.env.AMP_API_KEY ?? null }),
+)
 const line = (value) => process.stdout.write(`${JSON.stringify(value)}\n`)
 
 let prompt = ''

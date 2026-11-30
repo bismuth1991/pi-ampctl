@@ -125,13 +125,13 @@ export default function ampOrbExtension(pi: ExtensionAPI): void {
     name: 'amp_orb_accounts',
     label: 'Amp Orb Accounts',
     description:
-      'List configured Amp account profiles (personal/workspace) without revealing API keys.',
+      "List the Amp accounts in ~/.pi/agent/ampctl/settings.json and the projects each account's key can access (from `amp projects list`).",
     parameters: Type.Object({}),
-    execute: (_id, _params, signal) =>
+    execute: (_id, _params, signal, _onUpdate, ctx) =>
       run(
         Effect.gen(function* () {
           const runs = yield* Runs
-          return yield* runs.listAccounts
+          return yield* runs.listAccounts(ctx.cwd)
         }),
         signal,
       ),
@@ -147,14 +147,25 @@ export default function ampOrbExtension(pi: ExtensionAPI): void {
     ],
     parameters: Type.Object({
       prompt: Type.String({ description: 'Task prompt for the Amp Orb.' }),
-      account: Type.Optional(
-        Type.String({
-          description: 'Account profile name from ampctl.json.',
-        }),
+      account: Type.String({
+        description:
+          'Account name from ampctl/settings.json (see amp_orb_accounts).',
+      }),
+      visibility: Type.Optional(
+        Type.Union(
+          [
+            Type.Literal('private'),
+            Type.Literal('unlisted'),
+            Type.Literal('workspace'),
+            Type.Literal('group'),
+          ],
+          { description: "Thread visibility. Omit to use Amp's default." },
+        ),
       ),
       project: Type.Optional(
         Type.String({
-          description: 'Amp project (@namespace/name, owner/repo, or URL).',
+          description:
+            "Amp project (namespace/name or repository URL) the chosen account's key can access; checked with `amp projects get` before starting. Omit to run without a project.",
         }),
       ),
       orbSize: Type.Optional(
@@ -189,14 +200,6 @@ export default function ampOrbExtension(pi: ExtensionAPI): void {
         Type.String({
           description: 'Comma-separated thread features (e.g. fast, plaid).',
         }),
-      ),
-      visibility: Type.Optional(
-        Type.Union([
-          Type.Literal('private'),
-          Type.Literal('unlisted'),
-          Type.Literal('workspace'),
-          Type.Literal('group'),
-        ]),
       ),
       title: Type.Optional(Type.String()),
       labels: Type.Optional(Type.Array(Type.String())),

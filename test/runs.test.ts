@@ -1,3 +1,4 @@
+import type { StartParams } from '../src/runs.ts'
 import type * as Scope from 'effect/Scope'
 
 import * as NodeServices from '@effect/platform-node/NodeServices'
@@ -27,6 +28,11 @@ const Wake = Schema.Struct({
   attempt: Schema.Int,
   status: Schema.String,
   events: Schema.String,
+})
+
+const Alive = Schema.Struct({
+  args: Schema.Array(Schema.String),
+  key: Schema.String,
 })
 
 const Reply = Schema.Struct({
@@ -59,15 +65,33 @@ const readOutput = Effect.fnUntraced(function* (file: string) {
   return yield* fs.readFileString(file)
 })
 
+const ME = { account: 'me' } as const
+
+const ACCOUNTS = {
+  accounts: {
+    me: {
+      apiKey: 'personal-key',
+    },
+    ci: {
+      apiKey: 'ws-key',
+    },
+  },
+}
+
 const makeWorld = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
   const root = yield* fs.makeTempDirectoryScoped()
   const ampDir = `${root}/amp`
   yield* fs.makeDirectory(ampDir)
+  yield* fs.makeDirectory(`${root}/ampctl`)
+  const accountsFile = `${root}/ampctl/settings.json`
+  const writeAccounts = (accounts: unknown) =>
+    encodeCommand(accounts).pipe(
+      Effect.flatMap((text) => fs.writeFileString(accountsFile, text)),
+    )
+  yield* writeAccounts(ACCOUNTS)
   const env = {
-    AMP_ORB_STATE_DIR: `${root}/state`,
-    AMP_ORB_ACCOUNTS_FILE: `${root}/ampctl.json`,
-    AMP_CLI_PATH: `${FIXTURES}/fake-amp.mjs`,
+    PI_CODING_AGENT_DIR: root,
     FAKE_AMP_DIR: ampDir,
     PI_SESSION_FILE: `${root}/session.json`,
   }
@@ -85,14 +109,14 @@ const makeWorld = Effect.gen(function* () {
     fs.writeFileString(`${ampDir}/release-${pid}`, '')
 
   const supervisors = fs
-    .readDirectory(`${root}/state`, { recursive: true })
+    .readDirectory(`${root}/ampctl/runs`, { recursive: true })
     .pipe(
       Effect.map(Arr.filter(Str.endsWith('supervisor.json'))),
       Effect.flatMap(
         Effect.forEach(
           (file) =>
             fs
-              .readFileString(`${root}/state/${file}`)
+              .readFileString(`${root}/ampctl/runs/${file}`)
               .pipe(
                 Effect.flatMap(Schema.decodeUnknownEffect(SupervisorRecord)),
               ),
@@ -118,7 +142,15 @@ const makeWorld = Effect.gen(function* () {
       Effect.andThen(amps),
     )
 
-  return { env, ampDir, amps, release, waitForAmps } as const
+  return {
+    env,
+    ampDir,
+    accountsFile,
+    amps,
+    release,
+    waitForAmps,
+    writeAccounts,
+  } as const
 })
 type World = Effect.Success<typeof makeWorld>
 
@@ -204,7 +236,10 @@ describe('runs across pi restarts', () => {
       Effect.gen(function* () {
         const world = yield* makeWorld
         const before = yield* openPi(world)
-        const started = yield* before.call('amp_orb_start', { prompt: 'first' })
+        const started = yield* before.call('amp_orb_start', {
+          prompt: 'first',
+          ...ME,
+        })
         const runId = String(started.details['runId'])
         yield* world.waitForAmps(1)
         yield* before.crash
@@ -238,7 +273,10 @@ describe('runs across pi restarts', () => {
       Effect.gen(function* () {
         const world = yield* makeWorld
         const before = yield* openPi(world)
-        const started = yield* before.call('amp_orb_start', { prompt: 'first' })
+        const started = yield* before.call('amp_orb_start', {
+          prompt: 'first',
+          ...ME,
+        })
         const runId = String(started.details['runId'])
         const [pid] = yield* world.waitForAmps(1)
         yield* before.crash
@@ -266,7 +304,10 @@ describe('runs across pi restarts', () => {
     Effect.gen(function* () {
       const world = yield* makeWorld
       const first = yield* openPi(world)
-      const started = yield* first.call('amp_orb_start', { prompt: 'first' })
+      const started = yield* first.call('amp_orb_start', {
+        prompt: 'first',
+        ...ME,
+      })
       const runId = String(started.details['runId'])
       const [one] = yield* world.waitForAmps(1)
       yield* world.release(one ?? 0)
@@ -302,7 +343,10 @@ describe('runs across pi restarts', () => {
       Effect.gen(function* () {
         const world = yield* makeWorld
         const a = yield* openPi(world, 'a')
-        const started = yield* a.call('amp_orb_start', { prompt: 'first' })
+        const started = yield* a.call('amp_orb_start', {
+          prompt: 'first',
+          ...ME,
+        })
         const runId = String(started.details['runId'])
         yield* world.waitForAmps(1)
         yield* waitUntil(threadKnown(a, runId))
@@ -346,7 +390,10 @@ describe('runs across pi restarts', () => {
       Effect.gen(function* () {
         const world = yield* makeWorld
         const pi = yield* openPi(world)
-        const started = yield* pi.call('amp_orb_start', { prompt: 'first' })
+        const started = yield* pi.call('amp_orb_start', {
+          prompt: 'first',
+          ...ME,
+        })
         const runId = String(started.details['runId'])
         const record = `${String(started.details['dir'])}/attempts/1/supervisor.json`
         yield* world.waitForAmps(1)
@@ -393,7 +440,10 @@ describe('runs across pi restarts', () => {
       Effect.gen(function* () {
         const world = yield* makeWorld
         const before = yield* openPi(world)
-        const started = yield* before.call('amp_orb_start', { prompt: 'first' })
+        const started = yield* before.call('amp_orb_start', {
+          prompt: 'first',
+          ...ME,
+        })
         const runId = String(started.details['runId'])
         const [first] = yield* world.waitForAmps(1)
         yield* world.release(first ?? 0)
@@ -447,7 +497,7 @@ describe('wakes', () => {
           Effect.provideService(FileSystem.FileSystem, hooked),
         )
         const { runId } = yield* runs.start(
-          { prompt: 'first' },
+          { prompt: 'first', ...ME },
           world.ampDir,
           'main',
         )
@@ -487,7 +537,7 @@ describe('wakes', () => {
         ),
       )
       const { runId } = yield* runs.start(
-        { prompt: 'first' },
+        { prompt: 'first', ...ME },
         world.ampDir,
         'main',
       )
@@ -513,6 +563,86 @@ describe('wakes', () => {
       assert.include(output, 'answer to: go on')
       const again = yield* runs.claimWake(runId, 2)
       assert.isTrue(Option.isNone(again))
+    }).pipe(live),
+  )
+
+  it.live('runs amp as the chosen account, and rejects bad config', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const world = yield* makeWorld
+      const runs = yield* Runs.make.pipe(
+        Effect.provideService(
+          ConfigProvider.ConfigProvider,
+          ConfigProvider.fromUnknown(world.env),
+        ),
+      )
+      const launched = Effect.fnUntraced(function* (
+        params: Omit<StartParams, 'prompt'>,
+      ) {
+        yield* runs.start({ prompt: 'go', ...params }, world.ampDir, 'main')
+        const [pid] = yield* world.waitForAmps(1)
+        const alive = yield* fs.readFileString(`${world.ampDir}/alive-${pid}`)
+        yield* world.release(pid ?? 0)
+        yield* world.waitForAmps(0)
+        const seen = yield* Schema.decodeEffect(Schema.fromJsonString(Alive))(
+          alive,
+        )
+        return { key: seen.key, args: Arr.join(seen.args, ' ') }
+      })
+      const rejects = Effect.fnUntraced(function* (
+        params: Omit<StartParams, 'prompt'>,
+        expected: string,
+      ) {
+        const error = yield* runs
+          .start({ prompt: 'go', ...params }, world.ampDir, 'main')
+          .pipe(Effect.flip)
+        assert.include(error.message, expected)
+      })
+
+      const mine = yield* launched({
+        ...ME,
+        project: 'me/notes',
+        visibility: 'unlisted',
+      })
+      assert.strictEqual(mine.key, 'personal-key')
+      assert.include(mine.args, '--project me/notes')
+      assert.include(mine.args, '--visibility unlisted')
+
+      const ci = yield* launched({ account: 'ci', project: 'team/app' })
+      assert.strictEqual(ci.key, 'ws-key')
+      assert.include(ci.args, '--project team/app')
+      assert.notInclude(ci.args, '--visibility')
+
+      yield* rejects(
+        { ...ME, project: 'team/app' },
+        'amp projects get team/app --json failed: Error: No accessible Amp project matches "team/app"',
+      )
+      const listed = yield* runs.listAccounts(world.ampDir)
+      assert.deepStrictEqual(listed.accounts, [
+        { name: 'me', projects: ['me/notes'] },
+        { name: 'ci', projects: ['team/app'] },
+      ])
+
+      yield* world.writeAccounts({
+        accounts: { default: { apiKey: 'k' }, me: { apiKey: 'k' } },
+      })
+      yield* rejects({ account: 'you' }, 'Unknown Amp account "you"')
+
+      for (const bad of [
+        { accounts: { me: { apiKey: '' } } },
+        { accounts: { me: {} } },
+        { accounts: { me: { personal: { apiKey: 'k' } } } },
+        { accounts: { me: { apiKey: 'k', projects: ['me/notes'] } } },
+        { accounts: { me: { apiKey: 'k', url: 'https://ampcode.com' } } },
+        { default: 'me', accounts: { me: { apiKey: 'k' } } },
+      ]) {
+        yield* world.writeAccounts(bad)
+        yield* rejects(ME, 'Invalid')
+      }
+      yield* fs.remove(world.accountsFile)
+      yield* rejects(ME, 'does not exist')
+      const leftover = yield* world.amps
+      assert.deepStrictEqual(leftover, [])
     }).pipe(live),
   )
 })

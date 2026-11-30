@@ -12,6 +12,10 @@ export default defineConfig({
     include: ['{src,test,tooling}/**/*.{test,spec}.ts'],
     exclude: ['**/node_modules/**'],
     testTimeout: 30_000,
+    env: {
+      // oxlint-disable-next-line effecttsgo/process-env -- build config, not Effect code
+      PATH: `${import.meta.dirname}/test/fixtures/bin:${process.env['PATH']}`,
+    },
   },
   fmt: {
     printWidth: 80,
