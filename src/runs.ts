@@ -9,6 +9,7 @@ import * as Clock from 'effect/Clock'
 import * as Config from 'effect/Config'
 import * as Context from 'effect/Context'
 import * as DateTime from 'effect/DateTime'
+import * as Duration from 'effect/Duration'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
 import * as Fn from 'effect/Function'
@@ -581,6 +582,29 @@ const make = Effect.gen(function* () {
         const account = yield* resolveAccount(view.meta.account)
         if (view.meta.threadId === undefined) {
           yield* writeMeta(view.dir, { ...view.meta, threadId })
+        }
+        // `amp -ox` archives a thread when it finishes, and amp refuses to
+        // continue an archived thread.
+        const unarchived = yield* spawner
+          .exitCode(
+            ChildProcess.make(
+              settings.ampBin,
+              ['threads', 'archive', threadId, '--unarchive'],
+              { cwd, env: account.env, extendEnv: true },
+            ),
+          )
+          .pipe(
+            Effect.timeout(Duration.seconds(30)),
+            Effect.mapError((error) =>
+              RunError.make({
+                message: `Could not unarchive ${threadId}: ${error.message}`,
+              }),
+            ),
+          )
+        if (unarchived !== 0) {
+          return yield* fail(
+            `Could not unarchive ${threadId}: amp exited ${unarchived}.`,
+          )
         }
         const attemptDir = yield* launchAttempt({
           runId,

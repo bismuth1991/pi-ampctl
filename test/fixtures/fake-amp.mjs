@@ -4,15 +4,34 @@
 // Stands in for `amp ... --stream-json`. Prints a session line at once, then
 // waits until the test creates `release-<pid>` in FAKE_AMP_DIR before it
 // prints a result and exits 0. SIGTERM makes it exit 143 without a result.
-// `alive-<pid>` exists while it runs.
+// `alive-<pid>` exists while it runs. Like amp, it archives the thread when
+// it finishes and refuses to continue an archived thread until
+// `threads archive <id> --unarchive`.
 import fs from 'node:fs'
 import path from 'node:path'
 
 const ctl = process.env.FAKE_AMP_DIR ?? '.'
 const alive = path.join(ctl, `alive-${process.pid}`)
 const args = process.argv.slice(2)
+const archived = (id) => path.join(ctl, `archived-${id}`)
+
+if (args[0] === 'threads' && args[1] === 'archive') {
+  if (args.includes('--unarchive')) {
+    fs.rmSync(archived(args[2]), { force: true })
+  } else {
+    fs.writeFileSync(archived(args[2]), '')
+  }
+  process.exit(0)
+}
+
 const continued = args[0] === 'threads'
 const threadId = continued ? args[2] : `T-fake-${process.pid}`
+if (continued && fs.existsSync(archived(threadId))) {
+  process.stderr.write(
+    'Error: This thread is archived and cannot be continued.\n',
+  )
+  process.exit(1)
+}
 
 fs.writeFileSync(alive, JSON.stringify(args))
 const line = (value) => process.stdout.write(`${JSON.stringify(value)}\n`)
@@ -45,5 +64,8 @@ const timer = setInterval(() => {
     num_turns: 1,
   })
   fs.rmSync(alive, { force: true })
+  if (!args.includes('--no-archive-after-execute')) {
+    fs.writeFileSync(archived(threadId), '')
+  }
   process.exit(0)
 }, 20)
