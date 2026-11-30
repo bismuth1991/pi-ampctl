@@ -132,9 +132,9 @@ const makeWorld = Effect.gen(function* () {
 })
 type World = Effect.Success<typeof makeWorld>
 
-// Starts a pi stand-in for the world's session and waits until its session
-// started.
-const openPi = Effect.fnUntraced(function* (world: World) {
+// Starts a pi stand-in for one of the world's sessions and waits until the
+// session started.
+const openPi = Effect.fnUntraced(function* (world: World, session = 'main') {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
   const input = yield* Queue.unbounded<Uint8Array>()
   const replies = yield* Queue.unbounded<Reply>()
@@ -142,7 +142,10 @@ const openPi = Effect.fnUntraced(function* (world: World) {
   const wakes = yield* Ref.make<ReadonlyArray<typeof Wake.Type>>([])
   const handle = yield* spawner.spawn(
     ChildProcess.make(process.execPath, [`${FIXTURES}/pi-host.mjs`], {
-      env: world.env,
+      env: {
+        ...world.env,
+        PI_SESSION_FILE: `${world.env.PI_SESSION_FILE}.${session}`,
+      },
       extendEnv: true,
       stdin: Stream.fromQueue(input),
       forceKillAfter: Duration.seconds(1),
@@ -262,6 +265,43 @@ describe('runs across pi restarts', () => {
         const laterWakes = yield* later.wakes
         assert.lengthOf(laterWakes, 0)
       }).pipe(live),
+  )
+
+  it.live('keeps a run continued from another session in that session', () =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld
+      const first = yield* openPi(world)
+      const started = yield* first.call('amp_orb_start', { prompt: 'first' })
+      const runId = String(started.details['runId'])
+      const [one] = yield* world.waitForAmps(1)
+      yield* world.release(one ?? 0)
+      yield* waitUntil(Effect.map(first.wakes, Arr.isReadonlyArrayNonEmpty))
+      yield* first.quit
+
+      // Crashing the other session leaves its continue running; reopening
+      // that session watches it again.
+      const other = yield* openPi(world, 'other')
+      yield* other.call('amp_orb_continue', { runId, prompt: 'go on' })
+      const [two] = yield* world.waitForAmps(1)
+      yield* other.crash
+      const reopened = yield* openPi(world, 'other')
+      yield* world.release(two ?? 0)
+      yield* waitUntil(Effect.map(reopened.wakes, Arr.isReadonlyArrayNonEmpty))
+      const wakes = yield* reopened.wakes
+      assert.deepStrictEqual(
+        Arr.map(wakes, (wake) => [wake.runId, wake.attempt]),
+        [[runId, 2]],
+      )
+
+      // Quitting it cancels its next continue.
+      yield* reopened.call('amp_orb_continue', { runId, prompt: 'more' })
+      yield* world.waitForAmps(1)
+      yield* reopened.quit
+      yield* world.waitForAmps(0)
+      const last = yield* openPi(world, 'other')
+      const status = yield* statusOf(last, runId)
+      assert.strictEqual(status, 'cancelled')
+    }).pipe(live),
   )
 
   it.live(

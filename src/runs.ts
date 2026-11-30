@@ -615,9 +615,12 @@ const make = Effect.gen(function* () {
           env: account.env,
           cwd,
         })
+        // A run continued from another session now belongs to this one too.
+        knownDirs.set(runId, view.dir)
         return {
           runId,
           threadId,
+          dir: view.dir,
           attempt: view.attempt + 1,
           events: path.join(attemptDir, 'events.ndjson'),
         }

@@ -246,11 +246,18 @@ export default function ampOrbExtension(pi: ExtensionAPI): void {
         Effect.gen(function* () {
           const runs = yield* Runs
           const watcher = yield* Watcher
+          const known = runs.knownDirs.has(params.runId)
           const continued = yield* runs.continueRun(
             params.runId,
             params.prompt,
             ctx.cwd,
           )
+          if (!known) {
+            pi.appendEntry(ENTRY_TYPE, {
+              runId: continued.runId,
+              dir: continued.dir,
+            })
+          }
           yield* watcher.watch(params.runId, continued.attempt)
           return continued
         }),
