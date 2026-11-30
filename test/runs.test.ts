@@ -1,0 +1,326 @@
+import type * as Scope from 'effect/Scope'
+
+/**
+ * Runs survive pi: each test drives real pi stand-ins (fixtures/pi-host.mjs)
+ * that load the extension, with fixtures/fake-amp.mjs as the amp CLI, and
+ * kills or quits them between steps. A crash is SIGKILL, so no shutdown
+ * handler runs.
+ */
+import * as NodeServices from '@effect/platform-node/NodeServices'
+import { assert, describe, it } from '@effect/vitest'
+import * as Arr from 'effect/Array'
+import * as ConfigProvider from 'effect/ConfigProvider'
+import * as Duration from 'effect/Duration'
+import * as Effect from 'effect/Effect'
+import * as FileSystem from 'effect/FileSystem'
+import * as Option from 'effect/Option'
+import * as ChildProcess from 'effect/process/ChildProcess'
+import * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
+import * as Queue from 'effect/Queue'
+import * as Ref from 'effect/Ref'
+import * as Schedule from 'effect/Schedule'
+import * as Schema from 'effect/Schema'
+import * as Stream from 'effect/Stream'
+import * as Str from 'effect/String'
+
+import { SupervisorRecord } from '../src/attempt.mjs'
+import { Runs } from '../src/runs.ts'
+
+const FIXTURES = `${import.meta.dirname}/fixtures`
+
+const Wake = Schema.Struct({
+  runId: Schema.String,
+  attempt: Schema.Int,
+  status: Schema.String,
+  summary: Schema.NullOr(Schema.String),
+})
+
+const Reply = Schema.Struct({
+  isError: Schema.Boolean,
+  details: Schema.Record(Schema.String, Schema.Unknown),
+})
+type Reply = typeof Reply.Type
+
+const HostMessage = Schema.Union([
+  Schema.Struct({ ready: Schema.Boolean }),
+  Schema.Struct({ wake: Wake.pipe(Schema.Array) }),
+  Schema.Struct({ reply: Reply }),
+])
+const decodeMessage = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(HostMessage),
+)
+const encodeCommand = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))
+
+const waitUntil = <E, R>(check: Effect.Effect<boolean, E, R>) =>
+  check.pipe(
+    Effect.repeat({
+      schedule: Schedule.spaced(Duration.millis(20)),
+      until: (done) => done,
+    }),
+    Effect.timeout(Duration.seconds(15)),
+  )
+
+// A temporary home for one test: state, fake amp control files and the pi
+// session file. Every amp and supervisor left running is killed at the end.
+const makeWorld = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem
+  const root = yield* fs.makeTempDirectoryScoped()
+  const ampDir = `${root}/amp`
+  yield* fs.makeDirectory(ampDir)
+  const env = {
+    AMP_ORB_STATE_DIR: `${root}/state`,
+    AMP_ORB_ACCOUNTS_FILE: `${root}/accounts.json`,
+    AMP_CLI_PATH: `${FIXTURES}/fake-amp.mjs`,
+    FAKE_AMP_DIR: ampDir,
+    PI_SESSION_FILE: `${root}/session.json`,
+  }
+
+  // PIDs of the fake amps running now.
+  const amps = fs
+    .readDirectory(ampDir)
+    .pipe(
+      Effect.map((names) =>
+        Arr.flatMap(names, (name) =>
+          Str.startsWith('alive-')(name) ? [Number(Str.slice(6)(name))] : [],
+        ),
+      ),
+    )
+  const release = (pid: number) =>
+    fs.writeFileString(`${ampDir}/release-${pid}`, '')
+
+  const supervisors = fs
+    .readDirectory(`${root}/state`, { recursive: true })
+    .pipe(
+      Effect.map(Arr.filter(Str.endsWith('supervisor.json'))),
+      Effect.flatMap(
+        Effect.forEach(
+          (file) =>
+            fs
+              .readFileString(`${root}/state/${file}`)
+              .pipe(
+                Effect.flatMap(Schema.decodeUnknownEffect(SupervisorRecord)),
+              ),
+          { concurrency: 1 },
+        ),
+      ),
+      Effect.map(Arr.map((record) => record.pid)),
+    )
+  yield* Effect.addFinalizer(() =>
+    Effect.gen(function* () {
+      const pids = [...(yield* supervisors), ...(yield* amps)]
+      for (const pid of pids) {
+        yield* Effect.try({
+          try: () => process.kill(pid, 'SIGKILL'),
+          catch: String,
+        }).pipe(Effect.ignore)
+      }
+    }).pipe(Effect.ignore),
+  )
+
+  const waitForAmps = (count: number) =>
+    waitUntil(Effect.map(amps, (pids) => pids.length === count)).pipe(
+      Effect.andThen(amps),
+    )
+
+  return { env, ampDir, amps, release, waitForAmps } as const
+})
+type World = Effect.Success<typeof makeWorld>
+
+// Starts a pi stand-in for the world's session and waits until its session
+// started.
+const openPi = Effect.fnUntraced(function* (world: World) {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+  const input = yield* Queue.unbounded<Uint8Array>()
+  const replies = yield* Queue.unbounded<Reply>()
+  const ready = yield* Queue.unbounded<boolean>()
+  const wakes = yield* Ref.make<ReadonlyArray<typeof Wake.Type>>([])
+  const handle = yield* spawner.spawn(
+    ChildProcess.make(process.execPath, [`${FIXTURES}/pi-host.mjs`], {
+      env: world.env,
+      extendEnv: true,
+      stdin: Stream.fromQueue(input),
+      forceKillAfter: Duration.seconds(1),
+    }),
+  )
+  yield* handle.stdout.pipe(
+    Stream.decodeText,
+    Stream.splitLines,
+    Stream.mapEffect((line) => decodeMessage(line)),
+    Stream.runForEach((message) => {
+      if ('reply' in message) {
+        return Queue.offer(replies, message.reply)
+      }
+      if ('wake' in message) {
+        return Ref.update(wakes, Arr.appendAll(message.wake))
+      }
+      return Queue.offer(ready, true)
+    }),
+    Effect.forkScoped,
+  )
+  yield* Queue.take(ready)
+
+  const send = Effect.fnUntraced(function* (command: unknown) {
+    const line = yield* encodeCommand(command)
+    yield* Queue.offer(input, new TextEncoder().encode(`${line}\n`))
+    return yield* Queue.take(replies)
+  })
+  const call = (tool: string, params: Record<string, unknown>) =>
+    send({ cmd: 'call', tool, params })
+
+  return {
+    call,
+    wakes: Ref.get(wakes),
+    quit: send({ cmd: 'quit' }),
+    crash: handle.kill({ killSignal: 'SIGKILL' }),
+  } as const
+})
+
+// Live time and real processes, so no TestClock.
+const live = <A, E>(
+  effect: Effect.Effect<A, E, NodeServices.NodeServices | Scope.Scope>,
+) =>
+  effect.pipe(
+    Effect.scoped,
+    // @effect-diagnostics-next-line strictEffectProvide:off
+    Effect.provide(NodeServices.layer),
+  )
+
+const statusOf = (
+  pi: Effect.Success<ReturnType<typeof openPi>>,
+  runId: string,
+) =>
+  pi
+    .call('amp_orb_status', { runId })
+    .pipe(Effect.map((reply) => reply.details['status']))
+
+describe('runs across pi restarts', () => {
+  it.live(
+    'cancels, and refuses to continue, a run that outlived a pi crash',
+    () =>
+      Effect.gen(function* () {
+        const world = yield* makeWorld
+        const before = yield* openPi(world)
+        const started = yield* before.call('amp_orb_start', { prompt: 'first' })
+        const runId = String(started.details['runId'])
+        yield* world.waitForAmps(1)
+        yield* before.crash
+
+        const after = yield* openPi(world)
+        const status = yield* statusOf(after, runId)
+        assert.strictEqual(status, 'running')
+        const continued = yield* after.call('amp_orb_continue', {
+          runId,
+          prompt: 'again',
+        })
+        assert.isTrue(continued.isError)
+        const amps = yield* world.amps
+        assert.lengthOf(amps, 1)
+
+        const cancelled = yield* after.call('amp_orb_cancel', { runId })
+        assert.isFalse(cancelled.isError, String(cancelled.details['error']))
+        yield* world.waitForAmps(0)
+        yield* waitUntil(
+          Effect.map(
+            statusOf(after, runId),
+            (status) => status === 'cancelled',
+          ),
+        )
+      }).pipe(live),
+  )
+
+  it.live(
+    'wakes the next session, once, for a run that ended while pi was down',
+    () =>
+      Effect.gen(function* () {
+        const world = yield* makeWorld
+        const before = yield* openPi(world)
+        const started = yield* before.call('amp_orb_start', { prompt: 'first' })
+        const runId = String(started.details['runId'])
+        const [pid] = yield* world.waitForAmps(1)
+        yield* before.crash
+        yield* world.release(pid ?? 0)
+        yield* world.waitForAmps(0)
+
+        const after = yield* openPi(world)
+        yield* waitUntil(Effect.map(after.wakes, Arr.isReadonlyArrayNonEmpty))
+        const wakes = yield* after.wakes
+        assert.deepStrictEqual(
+          Arr.map(wakes, (wake) => [wake.runId, wake.status, wake.summary]),
+          [[runId, 'completed', 'answer to: first']],
+        )
+        const result = yield* after.call('amp_orb_result', { runId })
+        assert.strictEqual(result.details['result'], 'answer to: first')
+
+        const later = yield* openPi(world)
+        yield* Effect.sleep(Duration.seconds(1.5))
+        const laterWakes = yield* later.wakes
+        assert.lengthOf(laterWakes, 0)
+      }).pipe(live),
+  )
+
+  it.live(
+    "reports a continue stopped by quitting pi as cancelled, not the first prompt's answer",
+    () =>
+      Effect.gen(function* () {
+        const world = yield* makeWorld
+        const before = yield* openPi(world)
+        const started = yield* before.call('amp_orb_start', { prompt: 'first' })
+        const runId = String(started.details['runId'])
+        const [first] = yield* world.waitForAmps(1)
+        yield* world.release(first ?? 0)
+        yield* waitUntil(Effect.map(before.wakes, Arr.isReadonlyArrayNonEmpty))
+        yield* before.call('amp_orb_continue', { runId, prompt: 'go on' })
+        yield* world.waitForAmps(1)
+        yield* before.quit
+        yield* world.waitForAmps(0)
+
+        const after = yield* openPi(world)
+        yield* waitUntil(
+          Effect.map(
+            statusOf(after, runId),
+            (status) => status === 'cancelled',
+          ),
+        )
+        const result = yield* after.call('amp_orb_result', { runId })
+        assert.strictEqual(result.details['status'], 'cancelled')
+        assert.isNull(result.details['result'])
+      }).pipe(live),
+  )
+})
+
+// A wake waits 250 ms in the watcher's queue before it is claimed, so a
+// continue can replace its attempt in between. Through a real pi that window
+// is too narrow to hit reliably, so this drives the claim directly.
+describe('wakes', () => {
+  it.live('never claims a wake for an attempt that a continue replaced', () =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld
+      const runs = yield* Runs.make.pipe(
+        Effect.provideService(
+          ConfigProvider.ConfigProvider,
+          ConfigProvider.fromUnknown(world.env),
+        ),
+      )
+      // fake amp keeps its control files in its working directory.
+      const { runId } = yield* runs.start({ prompt: 'first' }, world.ampDir)
+      const [first] = yield* world.waitForAmps(1)
+      yield* world.release(first ?? 0)
+      yield* waitUntil(runs.isSettled(runId, 1))
+
+      yield* runs.continueRun(runId, 'go on', world.ampDir)
+      const [second] = yield* world.waitForAmps(1)
+      const stale = yield* runs.claimWake(runId, 1)
+      assert.isTrue(Option.isNone(stale))
+
+      yield* world.release(second ?? 0)
+      yield* waitUntil(runs.isSettled(runId, 2))
+      const wake = yield* runs.claimWake(runId, 2)
+      assert.deepStrictEqual(
+        Option.map(wake, (item) => [item.attempt, item.status, item.summary]),
+        Option.some([2, 'completed', 'answer to: go on']),
+      )
+      const again = yield* runs.claimWake(runId, 2)
+      assert.isTrue(Option.isNone(again))
+    }).pipe(live),
+  )
+})
