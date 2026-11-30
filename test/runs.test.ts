@@ -32,7 +32,7 @@ const Wake = Schema.Struct({
   runId: Schema.String,
   attempt: Schema.Int,
   status: Schema.String,
-  summary: Schema.NullOr(Schema.String),
+  events: Schema.String,
 })
 
 const Reply = Schema.Struct({
@@ -59,6 +59,12 @@ const waitUntil = <E, R>(check: Effect.Effect<boolean, E, R>) =>
     }),
     Effect.timeout(Duration.seconds(15)),
   )
+
+// What the agent reads with jq.
+const readOutput = Effect.fnUntraced(function* (file: string) {
+  const fs = yield* FileSystem.FileSystem
+  return yield* fs.readFileString(file)
+})
 
 // A temporary home for one test: state, fake amp control files and the pi
 // session file. Every amp and supervisor left running is killed at the end.
@@ -245,11 +251,11 @@ describe('runs across pi restarts', () => {
         yield* waitUntil(Effect.map(after.wakes, Arr.isReadonlyArrayNonEmpty))
         const wakes = yield* after.wakes
         assert.deepStrictEqual(
-          Arr.map(wakes, (wake) => [wake.runId, wake.status, wake.summary]),
-          [[runId, 'completed', 'answer to: first']],
+          Arr.map(wakes, (wake) => [wake.runId, wake.status]),
+          [[runId, 'completed']],
         )
-        const result = yield* after.call('amp_orb_result', { runId })
-        assert.strictEqual(result.details['result'], 'answer to: first')
+        const output = yield* readOutput(wakes[0]?.events ?? '')
+        assert.include(output, 'answer to: first')
 
         const later = yield* openPi(world)
         yield* Effect.sleep(Duration.seconds(1.5))
@@ -281,9 +287,10 @@ describe('runs across pi restarts', () => {
             (status) => status === 'cancelled',
           ),
         )
-        const result = yield* after.call('amp_orb_result', { runId })
-        assert.strictEqual(result.details['status'], 'cancelled')
-        assert.isNull(result.details['result'])
+        const status = yield* after.call('amp_orb_status', { runId })
+        assert.strictEqual(status.details['attempt'], 2)
+        const output = yield* readOutput(String(status.details['events']))
+        assert.notInclude(output, 'answer to: first')
       }).pipe(live),
   )
 })
@@ -316,9 +323,13 @@ describe('wakes', () => {
       yield* waitUntil(runs.isSettled(runId, 2))
       const wake = yield* runs.claimWake(runId, 2)
       assert.deepStrictEqual(
-        Option.map(wake, (item) => [item.attempt, item.status, item.summary]),
-        Option.some([2, 'completed', 'answer to: go on']),
+        Option.map(wake, (item) => [item.attempt, item.status]),
+        Option.some([2, 'completed']),
       )
+      const output = yield* readOutput(
+        Option.match(wake, { onNone: () => '', onSome: (item) => item.events }),
+      )
+      assert.include(output, 'answer to: go on')
       const again = yield* runs.claimWake(runId, 2)
       assert.isTrue(Option.isNone(again))
     }).pipe(live),

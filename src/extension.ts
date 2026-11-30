@@ -37,7 +37,7 @@ const err = (message: string) => ({
 })
 
 const wakeLine = (item: WakeItem) =>
-  `- ${item.runId} (${item.account}${item.threadId === null ? '' : `, ${item.threadId}`}): ${item.status} (exit ${item.exitCode ?? '?'})${item.summary === null ? '' : ` — ${item.summary}`}`
+  `- ${item.runId} attempt ${item.attempt}: ${item.status}${item.error === null ? '' : ` (${item.error})`}\n  output: ${item.events}\n  stderr: ${item.stderr}`
 
 export default function ampOrbExtension(pi: ExtensionAPI): void {
   // Set while the session closes, so no wake reaches it.
@@ -51,7 +51,7 @@ export default function ampOrbExtension(pi: ExtensionAPI): void {
       pi.sendMessage(
         {
           customType: 'amp-orb-done',
-          content: `Amp Orb run(s) finished:\n${Arr.join(Arr.map(items, wakeLine), '\n')}\nCall \`amp_orb_result\` for full output.`,
+          content: `Amp Orb run(s) finished:\n${Arr.join(Arr.map(items, wakeLine), '\n')}\nThe output is amp's stream JSON, one event per line; the final answer is the last line with type "result".`,
           display: true,
           details: { runs: items },
         },
@@ -146,7 +146,7 @@ export default function ampOrbExtension(pi: ExtensionAPI): void {
     name: 'amp_orb_start',
     label: 'Start Amp Orb',
     description:
-      'Launch an Amp Orb subagent asynchronously. Streams NDJSON to disk and wakes you when complete.',
+      'Launch an Amp Orb subagent in the background. Amp writes its stream JSON to the returned events file, and you are woken with the file path when it finishes.',
     promptGuidelines: [
       'Do not poll amp_orb_status in a loop after starting Orbs; continue other work and wait for the amp-orb-done wakeup.',
     ],
@@ -226,7 +226,6 @@ export default function ampOrbExtension(pi: ExtensionAPI): void {
           const started = yield* runs.start(params, ctx.cwd)
           pi.appendEntry(ENTRY_TYPE, {
             runId: started.runId,
-            account: started.account,
             dir: started.dir,
           })
           yield* watcher.watch(started.runId, 1)
@@ -263,36 +262,13 @@ export default function ampOrbExtension(pi: ExtensionAPI): void {
     name: 'amp_orb_status',
     label: 'Amp Orb Status',
     description:
-      'Check one runId or list recent Orb runs. Recovers remote state via amp threads export if the run was lost locally.',
-    parameters: Type.Object({ runId: Type.Optional(Type.String()) }),
+      "Check whether an Orb run's latest prompt is still running, and get its output file paths.",
+    parameters: Type.Object({ runId: Type.String() }),
     execute: (_id, params, signal) =>
       run(
         Effect.gen(function* () {
           const runs = yield* Runs
           return yield* runs.status(params.runId)
-        }),
-        signal,
-      ),
-  })
-
-  pi.registerTool({
-    name: 'amp_orb_result',
-    label: 'Amp Orb Result',
-    description:
-      'Read the compact final result (and optional tool names/stderr) of the latest prompt of an Amp Orb run without polluting context.',
-    parameters: Type.Object({
-      runId: Type.String(),
-      includeTools: Type.Optional(Type.Boolean()),
-      includeStderr: Type.Optional(Type.Boolean()),
-    }),
-    execute: (_id, params, signal) =>
-      run(
-        Effect.gen(function* () {
-          const runs = yield* Runs
-          return yield* runs.result(params.runId, {
-            includeTools: params.includeTools === true,
-            includeStderr: params.includeStderr === true,
-          })
         }),
         signal,
       ),

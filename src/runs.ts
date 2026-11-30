@@ -9,7 +9,6 @@ import * as Clock from 'effect/Clock'
 import * as Config from 'effect/Config'
 import * as Context from 'effect/Context'
 import * as DateTime from 'effect/DateTime'
-import * as Duration from 'effect/Duration'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
 import * as Fn from 'effect/Function'
@@ -35,11 +34,7 @@ import { ExitRecord, HEARTBEAT_STALE_MS, SupervisorRecord } from './attempt.mjs'
 //   <stateRoot>/<runId>/attempts/<n>/prompt.txt, supervisor.json,
 //     events.ndjson, stderr.log, exit.json, cancel, notified
 //
-// Only the latest attempt decides a run's status and result.
-
-const MAX_RESULT_CHARS = 12_000
-const CLOUD_EXPORT_TIMEOUT = Duration.seconds(15)
-const DEFAULT_URL = 'https://ampcode.com'
+// Only the latest attempt decides a run's status and output paths.
 
 export class RunError extends Schema.TaggedError<
   RunError,
@@ -106,15 +101,7 @@ const keyOf = (profile: AccountProfile) => {
 const RunMeta = Schema.Struct({
   runId: Schema.String,
   account: Schema.String,
-  project: Schema.optionalKey(Schema.String),
-  orbSize: Schema.optionalKey(Schema.String),
-  model: Schema.optionalKey(Schema.String),
-  mode: Schema.optionalKey(Schema.String),
-  effort: Schema.optionalKey(Schema.String),
-  visibility: Schema.optionalKey(Schema.String),
-  title: Schema.optionalKey(Schema.String),
   threadId: Schema.optionalKey(Schema.String),
-  startedAt: Schema.String,
 })
 type RunMeta = typeof RunMeta.Type
 const RunMetaJson = Schema.fromJsonString(RunMeta)
@@ -122,50 +109,18 @@ const decodeMeta = Schema.decodeUnknownOption(RunMetaJson)
 const decodeExit = Schema.decodeUnknownOption(ExitRecord)
 const decodeSupervisor = Schema.decodeUnknownOption(SupervisorRecord)
 
-// One line of `amp --stream-json`. Unknown keys are dropped; a line whose
-// known keys have unexpected types is skipped.
-const AmpEvent = Schema.Struct({
-  type: Schema.optionalKey(Schema.String),
-  session_id: Schema.optionalKey(Schema.String),
-  is_error: Schema.optionalKey(Schema.Boolean),
-  result: Schema.optionalKey(Schema.Unknown),
-  error: Schema.optionalKey(Schema.Unknown),
-  num_turns: Schema.optionalKey(Schema.Unknown),
-  duration_ms: Schema.optionalKey(Schema.Unknown),
-  usage: Schema.optionalKey(Schema.Unknown),
-  permission_denials: Schema.optionalKey(Schema.Unknown),
-  message: Schema.optionalKey(
-    Schema.Struct({
-      content: Schema.optionalKey(Schema.Unknown.pipe(Schema.Array)),
-    }),
-  ),
-})
-type AmpEvent = typeof AmpEvent.Type
-const decodeEventLine = Schema.decodeUnknownOption(
-  Schema.fromJsonString(AmpEvent),
-)
-const isToolUse = Schema.is(
-  Schema.Struct({ type: Schema.Literal('tool_use'), name: Schema.String }),
-)
-const isText = Schema.is(
-  Schema.Struct({ type: Schema.Literal('text'), text: Schema.String }),
-)
-
-const ExportMessage = Schema.Struct({
-  role: Schema.optionalKey(Schema.Unknown),
-  content: Schema.optionalKey(Schema.Unknown),
-})
-const decodeExport = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(
-    Schema.Struct({
-      messages: Schema.optionalKey(ExportMessage.pipe(Schema.Array)),
-    }),
-  ),
+// The thread ID, from the first line of amp's output that names it. The rest
+// of the output is left to the agent to read.
+const decodeSession = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ session_id: Schema.String })),
 )
 
 // ---------------------------------------------------------------------------
 // Views
 
+// How the latest attempt ended, from its exit record alone: `completed` when
+// amp exited 0, `error` when it exited otherwise or could not run, or `lost`
+// when its supervisor died without a record. Amp's output is not read.
 export type RunStatus = 'running' | 'completed' | 'error' | 'cancelled' | 'lost'
 
 export interface RunView {
@@ -176,95 +131,32 @@ export interface RunView {
   readonly attemptDir: string
   readonly status: RunStatus
   readonly exit: Option.Option<typeof ExitRecord.Type>
-  readonly events: ReadonlyArray<AmpEvent>
-  readonly threadId: Option.Option<string>
-  readonly lastResult: Option.Option<AmpEvent>
 }
 
 export interface WakeItem {
   readonly runId: string
   readonly attempt: number
-  readonly account: string
   readonly threadId: string | null
   readonly status: RunStatus
   readonly exitCode: number | null
-  readonly summary: string | null
+  readonly error: string | null
+  readonly events: string
+  readonly stderr: string
 }
-
-const clip = (text: string, max = MAX_RESULT_CHARS) =>
-  text.length <= max
-    ? text
-    : `${Fn.pipe(text, Str.slice(0, max))}\n...[truncated ${text.length - max} chars; inspect events.ndjson]`
-
-const asString = (value: unknown) =>
-  typeof value === 'string' ? Option.some(value) : Option.none()
-
-const isError = (event: Option.Option<AmpEvent>) =>
-  Option.exists(event, (result) => result.is_error === true)
-
-// The result's text, or its error's text when it failed.
-const resultText = (event: Option.Option<AmpEvent>) =>
-  Option.flatMap(event, (result) =>
-    asString(result.is_error === true ? result.error : result.result),
-  )
 
 const statusOf = (
   exit: Option.Option<typeof ExitRecord.Type>,
   alive: boolean,
-  lastResult: Option.Option<AmpEvent>,
 ): RunStatus =>
   Option.match(exit, {
     onSome: (record): RunStatus => {
       if (record.cancelled) {
         return 'cancelled'
       }
-      return record.exitCode === 0 &&
-        record.error === undefined &&
-        !isError(lastResult)
-        ? 'completed'
-        : 'error'
+      return record.exitCode === 0 ? 'completed' : 'error'
     },
-    onNone: (): RunStatus => {
-      if (alive) {
-        return 'running'
-      }
-      if (Option.isNone(lastResult)) {
-        return 'lost'
-      }
-      return isError(lastResult) ? 'error' : 'completed'
-    },
+    onNone: (): RunStatus => (alive ? 'running' : 'lost'),
   })
-
-const toolNames = (events: ReadonlyArray<AmpEvent>) =>
-  Fn.pipe(
-    events,
-    Arr.filter((event) => event.type === 'assistant'),
-    Arr.flatMap((event) => event.message?.content ?? []),
-    Arr.filter(isToolUse),
-    Arr.map((part) => part.name),
-  )
-
-export const wakeItem = (view: RunView): WakeItem => ({
-  runId: view.runId,
-  attempt: view.attempt,
-  account: view.meta.account,
-  threadId: Option.getOrNull(view.threadId),
-  status: view.status,
-  exitCode: Option.match(view.exit, {
-    onNone: () => null,
-    onSome: (exit) => exit.exitCode,
-  }),
-  summary: Fn.pipe(
-    view.lastResult,
-    Option.flatMap((result) =>
-      Option.orElse(asString(result.result), () => asString(result.error)),
-    ),
-    Option.map((text) =>
-      Fn.pipe(text, Str.replace(/\s+/g, ' '), Str.slice(0, 140)),
-    ),
-    Option.getOrNull,
-  ),
-})
 
 // None when the file does not exist.
 const absent = <A>(effect: Effect.Effect<A, PlatformError.PlatformError>) =>
@@ -392,7 +284,7 @@ const make = Effect.gen(function* () {
         Effect.map(keyOf(profile), (key) => ({
           name,
           isDefault: name === accounts.default,
-          url: profile.url ?? DEFAULT_URL,
+          url: profile.url ?? null,
           defaultProject: profile.defaultProject ?? null,
           visibility: profile.visibility ?? null,
           hasKey: Option.isSome(key),
@@ -407,18 +299,6 @@ const make = Effect.gen(function* () {
   })
 
   // ---- reading runs
-
-  // Skips lines that do not parse, such as the line amp is still writing.
-  const readEvents = (attemptDir: string) =>
-    readText(path.join(attemptDir, 'events.ndjson')).pipe(
-      Effect.map((text) =>
-        Fn.pipe(
-          Option.getOrElse(text, () => ''),
-          Str.split('\n'),
-          Arr.flatMap((line) => Option.toArray(decodeEventLine(line))),
-        ),
-      ),
-    )
 
   const ageMs = Effect.fnUntraced(
     function* (file: string) {
@@ -495,8 +375,6 @@ const make = Effect.gen(function* () {
     const attemptDir = path.join(dir, 'attempts', String(attempt.value))
     const exitText = yield* readText(path.join(attemptDir, 'exit.json'))
     const exit = Option.flatMap(exitText, decodeExit)
-    const events = yield* readEvents(attemptDir)
-    const lastResult = Arr.findLast(events, (event) => event.type === 'result')
     const alive = Option.isNone(exit) ? yield* isAlive(attemptDir) : false
     return Option.some<RunView>({
       runId,
@@ -504,15 +382,8 @@ const make = Effect.gen(function* () {
       meta: meta.value,
       attempt: attempt.value,
       attemptDir,
-      status: statusOf(exit, alive, lastResult),
+      status: statusOf(exit, alive),
       exit,
-      events,
-      threadId: Option.orElse(Option.fromUndefinedOr(meta.value.threadId), () =>
-        Arr.findFirst(events, (event) =>
-          Option.fromUndefinedOr(event.session_id),
-        ),
-      ),
-      lastResult,
     })
   })
 
@@ -526,67 +397,28 @@ const make = Effect.gen(function* () {
       ),
     )
 
-  // The last assistant text of the thread in Amp's cloud, for attempts whose
-  // local log has no result.
-  const recoverFromCloud = Effect.fnUntraced(
-    function* (threadId: string, account: string) {
-      const { env } = yield* resolveAccount(account)
-      const [stdout, stderr, exitCode] = yield* Effect.scoped(
-        Effect.flatMap(
-          spawner.spawn(
-            ChildProcess.make(
-              settings.ampBin,
-              ['threads', 'export', threadId],
-              {
-                env,
-                extendEnv: true,
-                stdin: 'ignore',
-              },
-            ),
+  // Continues record the thread ID in meta.json; until then it is only in
+  // the first attempt's output.
+  const threadIdOf = (view: RunView) =>
+    view.meta.threadId === undefined
+      ? fs.stream(path.join(view.dir, 'attempts', '1', 'events.ndjson')).pipe(
+          Stream.decodeText,
+          Stream.splitLines,
+          Stream.map((line) => decodeSession(line)),
+          Stream.filter(Option.isSome),
+          Stream.runHead,
+          Effect.map((line) =>
+            Option.map(Option.flatten(line), (session) => session.session_id),
           ),
-          (handle) =>
-            Effect.all(
-              [
-                handle.stdout.pipe(Stream.decodeText, Stream.mkString),
-                handle.stderr.pipe(Stream.decodeText, Stream.mkString),
-                handle.exitCode,
-              ],
-              { concurrency: 'unbounded' },
-            ),
-        ),
-      ).pipe(Effect.timeout(CLOUD_EXPORT_TIMEOUT))
-      if (exitCode !== 0) {
-        const message = Str.trim(stderr)
-        return {
-          recovered: false,
-          error: message === '' ? `amp exited ${exitCode}` : message,
-        }
-      }
-      const exported = yield* decodeExport(stdout)
-      const text = Fn.pipe(
-        Arr.findLast(
-          exported.messages ?? [],
-          (message) => message.role === 'assistant',
-        ),
-        Option.flatMap(({ content }) =>
-          Arr.isArray(content)
-            ? Option.some(
-                Fn.pipe(
-                  content,
-                  Arr.filter(isText),
-                  Arr.map((part) => part.text),
-                  Arr.join('\n'),
-                ),
-              )
-            : asString(content),
-        ),
-      )
-      return { recovered: true, lastAssistantText: Option.getOrNull(text) }
-    },
-    Effect.catch((error) =>
-      Effect.succeed({ recovered: false, error: error.message }),
-    ),
-  )
+          Effect.orElseSucceed(() => Option.none<string>()),
+        )
+      : Effect.succeedSome(view.meta.threadId)
+
+  // Where the agent reads an attempt's output.
+  const outputOf = (view: RunView) => ({
+    events: path.join(view.attemptDir, 'events.ndjson'),
+    stderr: path.join(view.attemptDir, 'stderr.log'),
+  })
 
   // ---- launching
 
@@ -712,21 +544,8 @@ const make = Effect.gen(function* () {
     ]
 
     const dir = path.join(settings.stateRoot, runId)
-    const now = yield* DateTime.now
-    const meta: RunMeta = {
-      runId,
-      account: account.name,
-      ...(project === undefined ? {} : { project }),
-      ...(params.orbSize === undefined ? {} : { orbSize: params.orbSize }),
-      ...(params.model === undefined ? {} : { model: params.model }),
-      ...(params.mode === undefined ? {} : { mode: params.mode }),
-      ...(params.effort === undefined ? {} : { effort: params.effort }),
-      ...(visibility === undefined ? {} : { visibility }),
-      ...(params.title === undefined ? {} : { title: params.title }),
-      startedAt: DateTime.formatIso(now),
-    }
     yield* fs.makeDirectory(dir, { recursive: true, mode: 0o700 })
-    yield* writeMeta(dir, meta)
+    yield* writeMeta(dir, { runId, account: account.name })
     knownDirs.set(runId, dir)
     const attemptDir = yield* launchAttempt({
       runId,
@@ -741,9 +560,8 @@ const make = Effect.gen(function* () {
       runId,
       account: account.name,
       dir,
-      project: project ?? '(inferred)',
-      orbSize: params.orbSize ?? '(default)',
-      logPath: path.join(attemptDir, 'events.ndjson'),
+      attempt: 1,
+      events: path.join(attemptDir, 'events.ndjson'),
     }
   })
 
@@ -755,15 +573,16 @@ const make = Effect.gen(function* () {
         if (view.status === 'running') {
           return yield* fail(`Run ${runId} is still active.`)
         }
-        if (Option.isNone(view.threadId)) {
+        const found = yield* threadIdOf(view)
+        if (Option.isNone(found)) {
           return yield* fail(`Run ${runId} has no Amp threadId yet.`)
         }
-        const threadId = view.threadId.value
+        const threadId = found.value
         const account = yield* resolveAccount(view.meta.account)
         if (view.meta.threadId === undefined) {
           yield* writeMeta(view.dir, { ...view.meta, threadId })
         }
-        yield* launchAttempt({
+        const attemptDir = yield* launchAttempt({
           runId,
           dir: view.dir,
           attempt: view.attempt + 1,
@@ -775,9 +594,8 @@ const make = Effect.gen(function* () {
         return {
           runId,
           threadId,
-          account: view.meta.account,
           attempt: view.attempt + 1,
-          status: 'continuing',
+          events: path.join(attemptDir, 'events.ndjson'),
         }
       }),
     )
@@ -790,142 +608,24 @@ const make = Effect.gen(function* () {
       return yield* fail(`Run ${runId} is not running (${view.status}).`)
     }
     yield* createOnce(path.join(view.attemptDir, 'cancel'))
-    return {
-      runId,
-      threadId: Option.getOrNull(view.threadId),
-      attempt: view.attempt,
-      status: 'cancelling',
-    }
+    return { runId, attempt: view.attempt, status: 'cancelling' }
   })
 
-  // ---- reporting
-
-  const describe = Effect.fnUntraced(function* (view: RunView) {
-    const cloud =
-      view.status === 'lost' && Option.isSome(view.threadId)
-        ? yield* Effect.asSome(
-            recoverFromCloud(view.threadId.value, view.meta.account),
-          )
-        : Option.none()
-    return {
-      runId: view.runId,
-      account: view.meta.account,
-      project: view.meta.project ?? null,
-      orbSize: view.meta.orbSize ?? null,
-      threadId: Option.getOrNull(view.threadId),
-      attempt: view.attempt,
-      status: view.status,
-      events: view.events.length,
-      lastTools: Arr.takeRight(toolNames(view.events), 5),
-      startedAt: view.meta.startedAt,
-      finishedAt: Option.getOrNull(
-        Option.map(view.exit, (exit) => exit.finishedAt),
-      ),
-      ...Option.match(cloud, {
-        onNone: () => ({}),
-        onSome: (cloudRecovery) => ({ cloudRecovery }),
-      }),
-    }
-  })
-
-  const listRunIds = fs.readDirectory(settings.stateRoot).pipe(
-    Effect.catchReason('PlatformError', 'NotFound', () => Effect.succeed([])),
-    Effect.map((names) =>
-      Arr.dedupe([
-        ...knownDirs.keys(),
-        ...Arr.filter(names, Str.startsWith('orb_')),
-      ]),
-    ),
-  )
-
-  const status = Effect.fnUntraced(function* (runId: string | undefined) {
-    if (runId !== undefined) {
-      const view = yield* inspectKnown(runId)
-      return yield* describe(view)
-    }
-    const ids = yield* listRunIds
-    const views = yield* Effect.forEach(ids, inspect, { concurrency: 8 })
-    const known = Arr.getSomes(views)
-    const runs = yield* Effect.forEach(Arr.takeRight(known, 20), describe, {
-      concurrency: 4,
-    })
-    return {
-      activeCount: Arr.filter(known, (view) => view.status === 'running')
-        .length,
-      runs,
-    }
-  })
-
-  const stderrTail = (attemptDir: string) =>
-    readText(path.join(attemptDir, 'stderr.log')).pipe(
-      Effect.map((text) =>
-        Option.map(text, (value) => clip(Str.slice(-4000)(value), 4000)),
-      ),
-    )
-
-  const result = Effect.fnUntraced(function* (
-    runId: string,
-    options: {
-      readonly includeTools: boolean
-      readonly includeStderr: boolean
-    },
-  ) {
+  const status = Effect.fnUntraced(function* (runId: string) {
     const view = yield* inspectKnown(runId)
-    const local = Option.map(resultText(view.lastResult), (text) => clip(text))
-    const cloud =
-      Option.isNone(local) &&
-      view.status !== 'running' &&
-      Option.isSome(view.threadId)
-        ? yield* recoverFromCloud(view.threadId.value, view.meta.account)
-        : undefined
-    const recovered = Fn.pipe(
-      Option.fromUndefinedOr(cloud),
-      Option.flatMap((recovery) =>
-        'lastAssistantText' in recovery
-          ? Option.fromNullOr(recovery.lastAssistantText)
-          : Option.none(),
-      ),
-      Option.map((text) => clip(text)),
-    )
-    const stderr: Option.Option<string> = options.includeStderr
-      ? yield* stderrTail(view.attemptDir)
-      : Option.none()
-    const accounts = yield* loadAccounts
-    const baseUrl = Fn.pipe(
-      Rec.get(accounts.accounts, view.meta.account),
-      Option.flatMap((profile) => Option.fromUndefinedOr(profile.url)),
-      Option.getOrElse(() => DEFAULT_URL),
-      Str.replace(/\/$/, ''),
-    )
-    const recoveredFromCloud = Option.isSome(recovered)
+    const threadId = yield* threadIdOf(view)
     return {
       runId,
-      account: view.meta.account,
-      threadId: Option.getOrNull(view.threadId),
-      url: Option.getOrNull(
-        Option.map(view.threadId, (id) => `${baseUrl}/threads/${id}`),
-      ),
       attempt: view.attempt,
-      status:
-        view.status === 'lost' && recoveredFromCloud
-          ? 'recovered'
-          : view.status,
-      isError:
-        isError(view.lastResult) ||
-        Option.exists(view.exit, (exit) => exit.exitCode !== 0),
-      result: Option.getOrNull(Option.orElse(local, () => recovered)),
-      numTurns: Option.getOrUndefined(view.lastResult)?.num_turns,
-      durationMs: Option.getOrUndefined(view.lastResult)?.duration_ms,
-      usage: Option.getOrUndefined(view.lastResult)?.usage,
-      permissionDenials: Option.getOrUndefined(view.lastResult)
-        ?.permission_denials,
-      eventCount: view.events.length,
-      recoveredFromCloud,
-      ...(options.includeTools ? { tools: toolNames(view.events) } : {}),
-      ...Option.match(stderr, {
-        onNone: () => ({}),
-        onSome: (tail) => ({ stderrTail: tail }),
-      }),
+      threadId: Option.getOrNull(threadId),
+      status: view.status,
+      exitCode: Option.getOrNull(
+        Option.flatMapNullishOr(view.exit, (exit) => exit.exitCode),
+      ),
+      error: Option.getOrNull(
+        Option.flatMapNullishOr(view.exit, (exit) => exit.error),
+      ),
+      ...outputOf(view),
     }
   })
 
@@ -979,9 +679,11 @@ const make = Effect.gen(function* () {
     const claimed = yield* createOnce(
       path.join(view.value.attemptDir, 'notified'),
     )
-    return claimed && view.value.status !== 'cancelled'
-      ? Option.some(wakeItem(view.value))
-      : Option.none<WakeItem>()
+    if (!claimed || view.value.status === 'cancelled') {
+      return Option.none<WakeItem>()
+    }
+    const ended = yield* status(runId)
+    return Option.some<WakeItem>(ended)
   })
 
   // Cancels this session's running attempts, as pi does when it closes a
@@ -1011,8 +713,6 @@ const make = Effect.gen(function* () {
     continueRun,
     cancel,
     status,
-    result,
-    inspect,
     unhandledAttempt,
     isSettled,
     claimWake,
