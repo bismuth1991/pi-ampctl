@@ -145,13 +145,9 @@ export interface StartParams {
   readonly project?: string | undefined
   readonly orbSize?: string | undefined
   readonly model?: string | undefined
-  readonly mode?: string | undefined
   readonly effort?: string | undefined
-  readonly features?: string | undefined
   readonly title?: string | undefined
-  readonly labels?: ReadonlyArray<string> | undefined
   readonly attach?: ReadonlyArray<string> | undefined
-  readonly keepUnarchived?: boolean | undefined
 }
 
 const make = Effect.gen(function* () {
@@ -542,9 +538,7 @@ const make = Effect.gen(function* () {
       ['--project', project],
       ['--orb-size', params.orbSize],
       ['--model', params.model],
-      ['--mode', params.mode],
       ['--effort', params.effort],
-      ['--features', params.features],
       ['--visibility', params.visibility],
       ['--title', params.title],
     ]
@@ -554,8 +548,6 @@ const make = Effect.gen(function* () {
       ...Arr.flatMap(flags, ([flag, value]) =>
         value === undefined ? [] : [flag, value],
       ),
-      ...(params.keepUnarchived === true ? ['--no-archive-after-execute'] : []),
-      ...Arr.flatMap(params.labels ?? [], (label) => ['--label', label]),
       ...Arr.flatMap(params.attach ?? [], (file) => ['--attach', file]),
     ]
 

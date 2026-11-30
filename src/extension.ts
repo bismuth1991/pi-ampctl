@@ -165,7 +165,7 @@ export default function ampOrbExtension(pi: ExtensionAPI): void {
       project: Type.Optional(
         Type.String({
           description:
-            "Amp project (namespace/name or repository URL) the chosen account's key can access; checked with `amp projects get` before starting. Omit to run without a project.",
+            "Amp project (namespace/name or repository URL) the chosen account's key can access; checked with `amp projects get` before starting. Omit to let Amp infer the project from the Git remotes of pi's working directory.",
         }),
       ),
       orbSize: Type.Optional(
@@ -180,11 +180,6 @@ export default function ampOrbExtension(pi: ExtensionAPI): void {
       model: Type.Optional(
         Type.String({ description: 'Explicit Amp model ID.' }),
       ),
-      mode: Type.Optional(
-        Type.String({
-          description: 'Agent mode (low, medium, high, ultra, or plugin mode).',
-        }),
-      ),
       effort: Type.Optional(
         Type.Union([
           Type.Literal('none'),
@@ -196,24 +191,13 @@ export default function ampOrbExtension(pi: ExtensionAPI): void {
           Type.Literal('max'),
         ]),
       ),
-      features: Type.Optional(
-        Type.String({
-          description: 'Comma-separated thread features (e.g. fast, plaid).',
-        }),
-      ),
       title: Type.Optional(Type.String()),
-      labels: Type.Optional(Type.Array(Type.String())),
       attach: Type.Optional(
         Type.Array(
           Type.String({
             description: 'Local file paths to upload to the Orb.',
           }),
         ),
-      ),
-      keepUnarchived: Type.Optional(
-        Type.Boolean({
-          description: 'Pass --no-archive-after-execute (default false).',
-        }),
       ),
     }),
     execute: (_id, params, signal, _onUpdate, ctx) =>
