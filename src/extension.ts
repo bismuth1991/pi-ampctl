@@ -154,7 +154,7 @@ export default function ampOrbExtension(pi: ExtensionAPI): void {
       prompt: Type.String({ description: 'Task prompt for the Amp Orb.' }),
       account: Type.Optional(
         Type.String({
-          description: 'Account profile name from accounts.json.',
+          description: 'Account profile name from ampctl.json.',
         }),
       ),
       project: Type.Optional(

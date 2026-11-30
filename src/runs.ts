@@ -3,6 +3,7 @@ import type * as Redacted from 'effect/Redacted'
 
 import * as NodeOs from 'node:os'
 
+import { getAgentDir } from '@earendil-works/pi-coding-agent'
 import * as Arr from 'effect/Array'
 import * as Clock from 'effect/Clock'
 import * as Config from 'effect/Config'
@@ -57,7 +58,8 @@ const Settings = Config.all({
     Config.withDefault(`${NodeOs.homedir()}/.local/state/amp-runs`),
   ),
   accountsFile: Config.String('AMP_ORB_ACCOUNTS_FILE').pipe(
-    Config.withDefault(`${NodeOs.homedir()}/.config/amp-orb/accounts.json`),
+    // pi's agent directory, ~/.pi/agent unless --agent-dir moved it.
+    Config.withDefault(`${getAgentDir()}/ampctl.json`),
   ),
   ampBin: Config.String('AMP_CLI_PATH').pipe(Config.withDefault('amp')),
 })
@@ -83,7 +85,7 @@ const decodeAccounts = Schema.decodeUnknownOption(
   Schema.fromJsonString(AccountsFile),
 )
 
-// The account's API key, from accounts.json or the environment variable it
+// The account's API key, from ampctl.json or the environment variable it
 // names.
 const keyOf = (profile: AccountProfile) => {
   if (profile.apiKey !== undefined) {

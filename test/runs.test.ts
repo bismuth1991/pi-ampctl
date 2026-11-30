@@ -69,7 +69,7 @@ const makeWorld = Effect.gen(function* () {
   yield* fs.makeDirectory(ampDir)
   const env = {
     AMP_ORB_STATE_DIR: `${root}/state`,
-    AMP_ORB_ACCOUNTS_FILE: `${root}/accounts.json`,
+    AMP_ORB_ACCOUNTS_FILE: `${root}/ampctl.json`,
     AMP_CLI_PATH: `${FIXTURES}/fake-amp.mjs`,
     FAKE_AMP_DIR: ampDir,
     PI_SESSION_FILE: `${root}/session.json`,
