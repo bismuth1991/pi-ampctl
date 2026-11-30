@@ -30,7 +30,12 @@ ext.default({
 
 await handlers.session_start(
   { reason: 'startup' },
-  { sessionManager: { getEntries: () => entries } },
+  {
+    sessionManager: {
+      getEntries: () => entries,
+      getSessionId: () => sessionFile,
+    },
+  },
 )
 send({ ready: true })
 

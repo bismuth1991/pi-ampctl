@@ -68,20 +68,21 @@ const make = Effect.gen(function* () {
       ),
     ).pipe(Effect.asVoid)
 
-  const adopt = Effect.forEach(
-    runs.knownDirs.keys(),
-    (runId) =>
-      runs.unhandledAttempt(runId).pipe(
-        Effect.flatMap(
-          Option.match({
-            onNone: () => Effect.void,
-            onSome: (attempt) => watch(runId, attempt),
-          }),
+  const adopt = (sender: string) =>
+    Effect.forEach(
+      runs.knownDirs.keys(),
+      (runId) =>
+        runs.unhandledAttempt(runId, sender).pipe(
+          Effect.flatMap(
+            Option.match({
+              onNone: () => Effect.void,
+              onSome: (attempt) => watch(runId, attempt),
+            }),
+          ),
+          Effect.ignore,
         ),
-        Effect.ignore,
-      ),
-    { concurrency: 8, discard: true },
-  )
+      { concurrency: 8, discard: true },
+    )
 
   return { watch, adopt } as const
 })

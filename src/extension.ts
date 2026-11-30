@@ -39,6 +39,7 @@ const wakeLine = (item: WakeItem) =>
 
 export default function ampOrbExtension(pi: ExtensionAPI): void {
   let closing = false
+  let session = ''
 
   const deliver = (items: Arr.NonEmptyReadonlyArray<WakeItem>) =>
     Effect.sync(() => {
@@ -83,6 +84,7 @@ export default function ampOrbExtension(pi: ExtensionAPI): void {
 
   pi.on('session_start', (_event, ctx: ExtensionContext) => {
     closing = false
+    session = ctx.sessionManager.getSessionId()
     const entries = Arr.flatMap(ctx.sessionManager.getEntries(), (entry) =>
       entry.type === 'custom' &&
       entry.customType === ENTRY_TYPE &&
@@ -97,7 +99,7 @@ export default function ampOrbExtension(pi: ExtensionAPI): void {
           runs.knownDirs.set(entry.runId, entry.dir)
         }
         const watcher = yield* Watcher
-        yield* watcher.adopt
+        yield* watcher.adopt(session)
       }),
     )
   })
@@ -113,7 +115,7 @@ export default function ampOrbExtension(pi: ExtensionAPI): void {
       .runPromise(
         Effect.gen(function* () {
           const runs = yield* Runs
-          yield* runs.cancelKnown
+          yield* runs.cancelKnown(session)
         }),
       )
       .finally(() => current.dispose())
@@ -216,7 +218,7 @@ export default function ampOrbExtension(pi: ExtensionAPI): void {
         Effect.gen(function* () {
           const runs = yield* Runs
           const watcher = yield* Watcher
-          const started = yield* runs.start(params, ctx.cwd)
+          const started = yield* runs.start(params, ctx.cwd, session)
           pi.appendEntry(ENTRY_TYPE, {
             runId: started.runId,
             dir: started.dir,
@@ -244,6 +246,7 @@ export default function ampOrbExtension(pi: ExtensionAPI): void {
             params.runId,
             params.prompt,
             ctx.cwd,
+            session,
           )
           if (!known) {
             pi.appendEntry(ENTRY_TYPE, {

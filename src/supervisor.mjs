@@ -51,6 +51,7 @@ const runAmp = Effect.gen(function* () {
   const amp = yield* spawner.spawn(
     ChildProcess.make(bin, args, {
       stdin: Stream.make(new TextEncoder().encode(`${prompt}\n`)),
+      detached: false,
       forceKillAfter: Duration.seconds(1),
     }),
   )

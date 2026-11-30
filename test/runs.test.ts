@@ -189,6 +189,14 @@ const statusOf = (
     .call('amp_orb_status', { runId })
     .pipe(Effect.map((reply) => reply.details['status']))
 
+const threadKnown = (
+  pi: Effect.Success<ReturnType<typeof openPi>>,
+  runId: string,
+) =>
+  pi
+    .call('amp_orb_status', { runId })
+    .pipe(Effect.map((reply) => reply.details['threadId'] !== null))
+
 describe('runs across pi restarts', () => {
   it.live(
     'cancels, and refuses to continue, a run that outlived a pi crash',
@@ -289,6 +297,97 @@ describe('runs across pi restarts', () => {
   )
 
   it.live(
+    'leaves an attempt another session sent alone on quit, and wakes only that session',
+    () =>
+      Effect.gen(function* () {
+        const world = yield* makeWorld
+        const a = yield* openPi(world, 'a')
+        const started = yield* a.call('amp_orb_start', { prompt: 'first' })
+        const runId = String(started.details['runId'])
+        yield* world.waitForAmps(1)
+        yield* waitUntil(threadKnown(a, runId))
+        yield* a.call('amp_orb_cancel', { runId })
+        yield* world.waitForAmps(0)
+        yield* waitUntil(
+          Effect.map(statusOf(a, runId), (status) => status === 'cancelled'),
+        )
+
+        const b = yield* openPi(world, 'b')
+        yield* b.call('amp_orb_continue', { runId, prompt: 'go on' })
+        const [two] = yield* world.waitForAmps(1)
+        yield* a.quit
+        yield* Effect.sleep(Duration.seconds(1))
+        const stillRunning = yield* world.amps
+        assert.lengthOf(stillRunning, 1)
+
+        yield* b.crash
+        const reopenedA = yield* openPi(world, 'a')
+        yield* world.release(two ?? 0)
+        yield* world.waitForAmps(0)
+        yield* Effect.sleep(Duration.seconds(1.5))
+        const stolen = yield* reopenedA.wakes
+        assert.lengthOf(stolen, 0)
+
+        const reopenedB = yield* openPi(world, 'b')
+        yield* waitUntil(
+          Effect.map(reopenedB.wakes, Arr.isReadonlyArrayNonEmpty),
+        )
+        const wakes = yield* reopenedB.wakes
+        assert.deepStrictEqual(
+          Arr.map(wakes, (wake) => [wake.runId, wake.attempt, wake.status]),
+          [[runId, 2, 'completed']],
+        )
+      }).pipe(live),
+  )
+
+  it.live(
+    'still reports, blocks, and cancels amp after its supervisor dies',
+    () =>
+      Effect.gen(function* () {
+        const world = yield* makeWorld
+        const pi = yield* openPi(world)
+        const started = yield* pi.call('amp_orb_start', { prompt: 'first' })
+        const runId = String(started.details['runId'])
+        const record = `${String(started.details['dir'])}/attempts/1/supervisor.json`
+        yield* world.waitForAmps(1)
+        const fs = yield* FileSystem.FileSystem
+        const supervisor = yield* fs
+          .readFileString(record)
+          .pipe(Effect.flatMap(Schema.decodeUnknownEffect(SupervisorRecord)))
+        yield* Effect.try({
+          try: () => process.kill(supervisor.pid, 'SIGKILL'),
+          catch: String,
+        })
+        yield* waitUntil(
+          Effect.try({
+            try: () => process.kill(supervisor.pid, 0),
+            catch: String,
+          }).pipe(
+            Effect.as(false),
+            Effect.orElseSucceed(() => true),
+          ),
+        )
+
+        const status = yield* statusOf(pi, runId)
+        assert.strictEqual(status, 'running')
+        const continued = yield* pi.call('amp_orb_continue', {
+          runId,
+          prompt: 'again',
+        })
+        assert.isTrue(continued.isError)
+        const amps = yield* world.amps
+        assert.lengthOf(amps, 1)
+
+        const cancelled = yield* pi.call('amp_orb_cancel', { runId })
+        assert.isFalse(cancelled.isError, String(cancelled.details['error']))
+        yield* world.waitForAmps(0)
+        yield* waitUntil(
+          Effect.map(statusOf(pi, runId), (status) => status === 'cancelled'),
+        )
+      }).pipe(live),
+  )
+
+  it.live(
     "reports a continue stopped by quitting pi as cancelled, not the first prompt's answer",
     () =>
       Effect.gen(function* () {
@@ -320,6 +419,64 @@ describe('runs across pi restarts', () => {
 })
 
 describe('wakes', () => {
+  it.live(
+    'describes the claimed attempt even if a continue lands mid-claim',
+    () =>
+      Effect.gen(function* () {
+        const world = yield* makeWorld
+        const base = yield* FileSystem.FileSystem
+        const onClaim = yield* Ref.make<Effect.Effect<void>>(Effect.void)
+        const hooked: FileSystem.FileSystem = {
+          ...base,
+          writeFileString: (file, data, options) =>
+            base
+              .writeFileString(file, data, options)
+              .pipe(
+                Effect.tap(() =>
+                  Str.endsWith('/attempts/1/notified')(file)
+                    ? onClaim.pipe(Ref.get, Effect.flatten)
+                    : Effect.void,
+                ),
+              ),
+        }
+        const runs = yield* Runs.make.pipe(
+          Effect.provideService(
+            ConfigProvider.ConfigProvider,
+            ConfigProvider.fromUnknown(world.env),
+          ),
+          Effect.provideService(FileSystem.FileSystem, hooked),
+        )
+        const { runId } = yield* runs.start(
+          { prompt: 'first' },
+          world.ampDir,
+          'main',
+        )
+        const [first] = yield* world.waitForAmps(1)
+        yield* world.release(first ?? 0)
+        yield* waitUntil(runs.isSettled(runId, 1))
+        yield* Ref.set(
+          onClaim,
+          runs
+            .continueRun(runId, 'go on', world.ampDir, 'main')
+            .pipe(Effect.asVoid, Effect.orDie),
+        )
+
+        const wake = yield* runs.claimWake(runId, 1)
+        yield* world.waitForAmps(1)
+        assert.deepStrictEqual(
+          Option.map(wake, (item) => [item.attempt, item.status]),
+          Option.some([1, 'completed']),
+        )
+        const output = yield* readOutput(
+          Option.match(wake, {
+            onNone: () => '',
+            onSome: (item) => item.events,
+          }),
+        )
+        assert.include(output, 'answer to: first')
+      }).pipe(live),
+  )
+
   it.live('never claims a wake for an attempt that a continue replaced', () =>
     Effect.gen(function* () {
       const world = yield* makeWorld
@@ -329,12 +486,16 @@ describe('wakes', () => {
           ConfigProvider.fromUnknown(world.env),
         ),
       )
-      const { runId } = yield* runs.start({ prompt: 'first' }, world.ampDir)
+      const { runId } = yield* runs.start(
+        { prompt: 'first' },
+        world.ampDir,
+        'main',
+      )
       const [first] = yield* world.waitForAmps(1)
       yield* world.release(first ?? 0)
       yield* waitUntil(runs.isSettled(runId, 1))
 
-      yield* runs.continueRun(runId, 'go on', world.ampDir)
+      yield* runs.continueRun(runId, 'go on', world.ampDir, 'main')
       const [second] = yield* world.waitForAmps(1)
       const stale = yield* runs.claimWake(runId, 1)
       assert.isTrue(Option.isNone(stale))

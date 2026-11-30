@@ -121,6 +121,7 @@ export interface WakeItem {
 const statusOf = (
   exit: Option.Option<typeof ExitRecord.Type>,
   alive: boolean,
+  cancelRequested: boolean,
 ): RunStatus =>
   Option.match(exit, {
     onSome: (record): RunStatus => {
@@ -129,7 +130,12 @@ const statusOf = (
       }
       return record.exitCode === 0 ? 'completed' : 'error'
     },
-    onNone: (): RunStatus => (alive ? 'running' : 'lost'),
+    onNone: (): RunStatus => {
+      if (alive) {
+        return 'running'
+      }
+      return cancelRequested ? 'cancelled' : 'lost'
+    },
   })
 
 const absent = <A>(effect: Effect.Effect<A, PlatformError.PlatformError>) =>
@@ -145,6 +151,15 @@ const isPidAlive = (pid: number) =>
   }).pipe(
     Effect.as(true),
     Effect.catch((message) => Effect.succeed(Str.includes('EPERM')(message))),
+  )
+
+const isGroupAlive = (pgid: number) =>
+  Effect.try({
+    try: () => process.kill(-pgid, 0),
+    catch: String,
+  }).pipe(
+    Effect.as(true),
+    Effect.orElseSucceed(() => false),
   )
 
 export interface StartParams {
@@ -286,21 +301,54 @@ const make = Effect.gen(function* () {
         Effect.orElseSucceed(() => true),
       )
 
+  const supervisorOf = (attemptDir: string) =>
+    readText(path.join(attemptDir, 'supervisor.json')).pipe(
+      Effect.map(Option.flatMap(decodeSupervisor)),
+    )
+
+  const isSupervisorAlive = Effect.fnUntraced(function* (
+    pid: number,
+    attemptDir: string,
+  ) {
+    if (!(yield* isPidAlive(pid))) {
+      return false
+    }
+    const age = yield* ageMs(path.join(attemptDir, 'supervisor.json'))
+    return age < HEARTBEAT_STALE_MS || (yield* isSupervisorOf(pid, attemptDir))
+  })
+
+  const isOrphaned = Effect.fnUntraced(function* (supervisorPid: number) {
+    if (yield* isPidAlive(supervisorPid)) {
+      return false
+    }
+    return yield* isGroupAlive(supervisorPid)
+  })
+
   const isAlive = Effect.fnUntraced(function* (attemptDir: string) {
-    const file = path.join(attemptDir, 'supervisor.json')
-    const text = yield* readText(file)
-    const supervisor = Option.flatMap(text, decodeSupervisor)
+    const supervisor = yield* supervisorOf(attemptDir)
     if (Option.isNone(supervisor)) {
       const age = yield* ageMs(attemptDir)
       return age < HEARTBEAT_STALE_MS
     }
     const { pid } = supervisor.value
-    const alive = yield* isPidAlive(pid)
-    if (!alive) {
-      return false
+    if (yield* isSupervisorAlive(pid, attemptDir)) {
+      return true
     }
-    const age = yield* ageMs(file)
-    return age < HEARTBEAT_STALE_MS || (yield* isSupervisorOf(pid, attemptDir))
+    return yield* isOrphaned(pid)
+  })
+
+  const requestCancel = Effect.fnUntraced(function* (attemptDir: string) {
+    yield* createOnce(path.join(attemptDir, 'cancel'))
+    const supervisor = yield* supervisorOf(attemptDir)
+    if (
+      Option.isSome(supervisor) &&
+      (yield* isOrphaned(supervisor.value.pid))
+    ) {
+      yield* Effect.try({
+        try: () => process.kill(-supervisor.value.pid, 'SIGTERM'),
+        catch: String,
+      }).pipe(Effect.ignore)
+    }
   })
 
   const latestAttempt = (dir: string) =>
@@ -331,13 +379,17 @@ const make = Effect.gen(function* () {
     const exitText = yield* readText(path.join(attemptDir, 'exit.json'))
     const exit = Option.flatMap(exitText, decodeExit)
     const alive = Option.isNone(exit) ? yield* isAlive(attemptDir) : false
+    const cancelRequested =
+      Option.isNone(exit) && !alive
+        ? yield* fs.exists(path.join(attemptDir, 'cancel'))
+        : false
     return Option.some<RunView>({
       runId,
       dir,
       meta: meta.value,
       attempt: attempt.value,
       attemptDir,
-      status: statusOf(exit, alive),
+      status: statusOf(exit, alive, cancelRequested),
       exit,
     })
   })
@@ -412,6 +464,7 @@ const make = Effect.gen(function* () {
     readonly prompt: string
     readonly env: Record<string, string | Redacted.Redacted>
     readonly cwd: string
+    readonly sender: string
   }) {
     const attempts = path.join(options.dir, 'attempts')
     const attemptDir = path.join(attempts, String(options.attempt))
@@ -423,6 +476,9 @@ const make = Effect.gen(function* () {
           fail(`Run ${options.runId} is still active.`),
         ),
       )
+    yield* fs.writeFileString(path.join(attemptDir, 'sender'), options.sender, {
+      mode: 0o600,
+    })
     yield* fs.writeFileString(
       path.join(attemptDir, 'prompt.txt'),
       options.prompt,
@@ -459,7 +515,11 @@ const make = Effect.gen(function* () {
     return attemptDir
   })
 
-  const start = Effect.fnUntraced(function* (params: StartParams, cwd: string) {
+  const start = Effect.fnUntraced(function* (
+    params: StartParams,
+    cwd: string,
+    sender: string,
+  ) {
     const account = yield* resolveAccount(params.account)
     const millis = yield* Clock.currentTimeMillis
     const suffix = yield* Random.nextIntBetween(0, 0xff_ff_ff)
@@ -499,6 +559,7 @@ const make = Effect.gen(function* () {
       prompt: params.prompt,
       env: account.env,
       cwd,
+      sender,
     })
     return {
       runId,
@@ -509,7 +570,12 @@ const make = Effect.gen(function* () {
     }
   })
 
-  const continueRun = (runId: string, prompt: string, cwd: string) =>
+  const continueRun = (
+    runId: string,
+    prompt: string,
+    cwd: string,
+    sender: string,
+  ) =>
     withRunLock(
       runId,
       Effect.gen(function* () {
@@ -555,6 +621,7 @@ const make = Effect.gen(function* () {
           prompt,
           env: account.env,
           cwd,
+          sender,
         })
         knownDirs.set(runId, view.dir)
         return {
@@ -572,12 +639,12 @@ const make = Effect.gen(function* () {
     if (view.status !== 'running') {
       return yield* fail(`Run ${runId} is not running (${view.status}).`)
     }
-    yield* createOnce(path.join(view.attemptDir, 'cancel'))
+    yield* requestCancel(view.attemptDir)
     return { runId, attempt: view.attempt, status: 'cancelling' }
   })
 
-  const status = Effect.fnUntraced(function* (runId: string) {
-    const view = yield* inspectKnown(runId)
+  const describe = Effect.fnUntraced(function* (view: RunView) {
+    const { runId } = view
     const threadId = yield* threadIdOf(view)
     return {
       runId,
@@ -594,18 +661,26 @@ const make = Effect.gen(function* () {
     }
   })
 
+  const status = (runId: string) =>
+    Effect.flatMap(inspectKnown(runId), describe)
+
   const attemptDirOf = (runId: string, attempt: number) =>
     path.join(runDir(runId), 'attempts', String(attempt))
 
-  const unhandledAttempt = Effect.fnUntraced(function* (runId: string) {
+  const unhandledAttempt = Effect.fnUntraced(function* (
+    runId: string,
+    sender: string,
+  ) {
     const attempt = yield* latestAttempt(runDir(runId))
     if (Option.isNone(attempt)) {
       return attempt
     }
-    const handled = yield* fs.exists(
-      path.join(attemptDirOf(runId, attempt.value), 'notified'),
-    )
-    return handled ? Option.none<number>() : attempt
+    const attemptDir = attemptDirOf(runId, attempt.value)
+    const handled = yield* fs.exists(path.join(attemptDir, 'notified'))
+    const sentBy = yield* readText(path.join(attemptDir, 'sender'))
+    return handled || !Option.contains(sentBy, sender)
+      ? Option.none<number>()
+      : attempt
   })
 
   const isSettled = Effect.fnUntraced(function* (
@@ -639,26 +714,25 @@ const make = Effect.gen(function* () {
     if (!claimed || view.value.status === 'cancelled') {
       return Option.none<WakeItem>()
     }
-    const ended = yield* status(runId)
+    const ended = yield* describe(view.value)
     return Option.some<WakeItem>(ended)
   })
 
-  const cancelKnown = Effect.forEach(
-    knownDirs.keys(),
-    (runId) =>
-      Effect.gen(function* () {
-        const attempt = yield* unhandledAttempt(runId)
-        if (
-          Option.isSome(attempt) &&
-          !(yield* isSettled(runId, attempt.value))
-        ) {
-          yield* createOnce(
-            path.join(attemptDirOf(runId, attempt.value), 'cancel'),
-          )
-        }
-      }).pipe(Effect.ignore),
-    { concurrency: 8, discard: true },
-  )
+  const cancelKnown = (sender: string) =>
+    Effect.forEach(
+      knownDirs.keys(),
+      (runId) =>
+        Effect.gen(function* () {
+          const attempt = yield* unhandledAttempt(runId, sender)
+          if (
+            Option.isSome(attempt) &&
+            !(yield* isSettled(runId, attempt.value))
+          ) {
+            yield* requestCancel(attemptDirOf(runId, attempt.value))
+          }
+        }).pipe(Effect.ignore),
+      { concurrency: 8, discard: true },
+    )
 
   return {
     knownDirs,
