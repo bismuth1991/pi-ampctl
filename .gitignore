@@ -1,0 +1,11 @@
+.DS_Store
+
+.amp/in
+.amp/portals/*
+.cache
+.env
+.env.*
+!.env.example
+
+dist
+node_modules
