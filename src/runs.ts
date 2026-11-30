@@ -133,6 +133,18 @@ const isGroupAlive = (pgid: number) =>
     Effect.orElseSucceed(() => false),
   )
 
+export const MODELS = {
+  'opus-5.5-medium': ['anthropic/claude-opus-5-5', 'medium'],
+  'opus-5.5-high': ['anthropic/claude-opus-5-5', 'high'],
+  'haiku-5.5-medium': ['anthropic/claude-haiku-5-5', 'medium'],
+  'fable-5.2-high': ['anthropic/claude-fable-5-2', 'high'],
+  'gpt-6.1-sol-high': ['openai/gpt-6.1-sol', 'high'],
+  'gpt-6-luna-medium': ['openai/gpt-6-luna', 'medium'],
+  'gemini-4-neon-high': ['google-vertex/gemini-4-neon', 'high'],
+} as const
+
+export type ModelPreset = keyof typeof MODELS
+
 export interface StartParams {
   readonly prompt: string
   readonly account: string
@@ -144,8 +156,7 @@ export interface StartParams {
     | undefined
   readonly project?: string | undefined
   readonly orbSize?: string | undefined
-  readonly model?: string | undefined
-  readonly effort?: string | undefined
+  readonly model?: ModelPreset | undefined
   readonly title?: string | undefined
   readonly attach?: ReadonlyArray<string> | undefined
 }
@@ -534,11 +545,12 @@ const make = Effect.gen(function* () {
     const millis = yield* Clock.currentTimeMillis
     const suffix = yield* Random.nextIntBetween(0, 0xff_ff_ff)
     const runId = `orb_${millis.toString(36)}_${Fn.pipe(suffix.toString(16), Str.padStart(6, '0'))}`
+    const [model, effort] = MODELS[params.model ?? 'opus-5.5-medium']
     const flags: ReadonlyArray<readonly [string, string | undefined]> = [
       ['--project', project],
       ['--orb-size', params.orbSize],
-      ['--model', params.model],
-      ['--effort', params.effort],
+      ['--model', model],
+      ['--effort', effort],
       ['--visibility', params.visibility],
       ['--title', params.title],
     ]

@@ -65,7 +65,7 @@ const readOutput = Effect.fnUntraced(function* (file: string) {
   return yield* fs.readFileString(file)
 })
 
-const ME = { account: 'me' } as const
+const ME = { account: 'me', model: 'haiku-5.5-medium' } as const
 
 const ACCOUNTS = {
   accounts: {
@@ -607,11 +607,26 @@ describe('wakes', () => {
       assert.strictEqual(mine.key, 'personal-key')
       assert.include(mine.args, '--project me/notes')
       assert.include(mine.args, '--visibility unlisted')
+      assert.include(
+        mine.args,
+        '--model anthropic/claude-haiku-5-5 --effort medium',
+      )
 
-      const ci = yield* launched({ account: 'ci', project: 'team/app' })
+      const ci = yield* launched({
+        account: 'ci',
+        model: 'gpt-6.1-sol-high',
+        project: 'team/app',
+      })
       assert.strictEqual(ci.key, 'ws-key')
       assert.include(ci.args, '--project team/app')
       assert.notInclude(ci.args, '--visibility')
+      assert.include(ci.args, '--model openai/gpt-6.1-sol --effort high')
+
+      const fallback = yield* launched({ account: 'ci', project: 'team/app' })
+      assert.include(
+        fallback.args,
+        '--model anthropic/claude-opus-5-5 --effort medium',
+      )
 
       yield* rejects(
         { ...ME, project: 'team/app' },
@@ -626,7 +641,7 @@ describe('wakes', () => {
       yield* world.writeAccounts({
         accounts: { default: { apiKey: 'k' }, me: { apiKey: 'k' } },
       })
-      yield* rejects({ account: 'you' }, 'Unknown Amp account "you"')
+      yield* rejects({ ...ME, account: 'you' }, 'Unknown Amp account "you"')
 
       for (const bad of [
         { accounts: { me: { apiKey: '' } } },

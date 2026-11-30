@@ -9,10 +9,11 @@ import * as Arr from 'effect/Array'
 import * as Effect from 'effect/Effect'
 import * as Layer from 'effect/Layer'
 import * as ManagedRuntime from 'effect/ManagedRuntime'
+import * as Rec from 'effect/Record'
 import * as Schema from 'effect/Schema'
 import { Type } from 'typebox'
 
-import { Runs } from './runs.ts'
+import { MODELS, Runs } from './runs.ts'
 import { Wakes, Watcher } from './watcher.ts'
 
 const ENTRY_TYPE = 'amp-orb-run'
@@ -178,18 +179,13 @@ export default function ampOrbExtension(pi: ExtensionAPI): void {
         ]),
       ),
       model: Type.Optional(
-        Type.String({ description: 'Explicit Amp model ID.' }),
-      ),
-      effort: Type.Optional(
-        Type.Union([
-          Type.Literal('none'),
-          Type.Literal('minimal'),
-          Type.Literal('low'),
-          Type.Literal('medium'),
-          Type.Literal('high'),
-          Type.Literal('xhigh'),
-          Type.Literal('max'),
-        ]),
+        Type.Union(
+          Arr.map(Rec.keys(MODELS), (preset) => Type.Literal(preset)),
+          {
+            description:
+              'Model and reasoning effort for the Orb: opus-5.5-medium (default), opus-5.5-high, haiku-5.5-medium, fable-5.2-high, gpt-6.1-sol-high, gpt-6-luna-medium, or gemini-4-neon-high.',
+          },
+        ),
       ),
       title: Type.Optional(Type.String()),
       attach: Type.Optional(
