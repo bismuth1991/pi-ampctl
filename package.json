@@ -10,7 +10,7 @@
   "scripts": {
     "test": "vp test run",
     "check": "vp check --fix",
-    "prepare": "effect-tsgo patch --typescript --oxlint --tsrs"
+    "prepare": "[ ! -x node_modules/.bin/effect-tsgo ] || effect-tsgo patch --typescript --oxlint --tsrs"
   },
   "dependencies": {
     "@effect/platform-node": "4.1.7",
