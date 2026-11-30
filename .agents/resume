@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Kernel settings are not kept in project snapshots, which skip .agents/setup,
-# so reapply the overcommit mode `vp lint` needs on every activation.
 if [ "$(cat /proc/sys/vm/overcommit_memory)" != 1 ]; then
   sudo -n sysctl -qw vm.overcommit_memory=1
 fi

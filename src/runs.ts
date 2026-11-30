@@ -27,16 +27,6 @@ import * as Str from 'effect/String'
 
 import { ExitRecord, HEARTBEAT_STALE_MS, SupervisorRecord } from './attempt.mjs'
 
-// A run is one Amp thread. Each prompt sent to it, the start and then every
-// continue, is an attempt with its own directory and its own detached
-// supervisor (supervisor.mjs), which owns amp and records how it ended:
-//
-//   <stateRoot>/<runId>/meta.json
-//   <stateRoot>/<runId>/attempts/<n>/prompt.txt, supervisor.json,
-//     events.ndjson, stderr.log, exit.json, cancel, notified
-//
-// Only the latest attempt decides a run's status and output paths.
-
 export class RunError extends Schema.TaggedError<
   RunError,
   { readonly brand: unique symbol }
@@ -46,15 +36,11 @@ export class RunError extends Schema.TaggedError<
 
 const fail = (message: string) => Effect.fail(RunError.make({ message }))
 
-// ---------------------------------------------------------------------------
-// Settings and accounts
-
 const Settings = Config.all({
   stateRoot: Config.String('AMP_ORB_STATE_DIR').pipe(
     Config.withDefault(`${NodeOs.homedir()}/.local/state/amp-runs`),
   ),
   accountsFile: Config.String('AMP_ORB_ACCOUNTS_FILE').pipe(
-    // pi's agent directory, ~/.pi/agent unless --agent-dir moved it.
     Config.withDefault(`${getAgentDir()}/ampctl.json`),
   ),
   ampBin: Config.String('AMP_CLI_PATH').pipe(Config.withDefault('amp')),
@@ -81,8 +67,6 @@ const decodeAccounts = Schema.decodeUnknownOption(
   Schema.fromJsonString(AccountsFile),
 )
 
-// The account's API key, from ampctl.json or the environment variable it
-// names.
 const keyOf = (profile: AccountProfile) => {
   if (profile.apiKey !== undefined) {
     return Effect.succeedSome(profile.apiKey)
@@ -96,9 +80,6 @@ const keyOf = (profile: AccountProfile) => {
   )
 }
 
-// ---------------------------------------------------------------------------
-// Files
-
 const RunMeta = Schema.Struct({
   runId: Schema.String,
   account: Schema.String,
@@ -110,18 +91,10 @@ const decodeMeta = Schema.decodeUnknownOption(RunMetaJson)
 const decodeExit = Schema.decodeUnknownOption(ExitRecord)
 const decodeSupervisor = Schema.decodeUnknownOption(SupervisorRecord)
 
-// The thread ID, from the first line of amp's output that names it. The rest
-// of the output is left to the agent to read.
 const decodeSession = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ session_id: Schema.String })),
 )
 
-// ---------------------------------------------------------------------------
-// Views
-
-// How the latest attempt ended, from its exit record alone: `completed` when
-// amp exited 0, `error` when it exited otherwise or could not run, or `lost`
-// when its supervisor died without a record. Amp's output is not read.
 export type RunStatus = 'running' | 'completed' | 'error' | 'cancelled' | 'lost'
 
 export interface RunView {
@@ -159,14 +132,12 @@ const statusOf = (
     onNone: (): RunStatus => (alive ? 'running' : 'lost'),
   })
 
-// None when the file does not exist.
 const absent = <A>(effect: Effect.Effect<A, PlatformError.PlatformError>) =>
   effect.pipe(
     Effect.asSome,
     Effect.catchReason('PlatformError', 'NotFound', () => Effect.succeedNone),
   )
 
-// EPERM means the process exists but belongs to someone else.
 const isPidAlive = (pid: number) =>
   Effect.try({
     try: () => process.kill(pid, 0),
@@ -175,9 +146,6 @@ const isPidAlive = (pid: number) =>
     Effect.as(true),
     Effect.catch((message) => Effect.succeed(Str.includes('EPERM')(message))),
   )
-
-// ---------------------------------------------------------------------------
-// Service
 
 export interface StartParams {
   readonly prompt: string
@@ -223,7 +191,6 @@ const make = Effect.gen(function* () {
     yield* writeAtomic(path.join(dir, 'meta.json'), text)
   })
 
-  // Creates `file` unless it exists; succeeds with whether this call made it.
   const createOnce = (file: string) =>
     fs.writeFileString(file, '', { flag: 'wx', mode: 0o600 }).pipe(
       Effect.as(true),
@@ -231,8 +198,6 @@ const make = Effect.gen(function* () {
         Effect.succeed(false),
       ),
     )
-
-  // ---- accounts
 
   const loadAccounts = readText(settings.accountsFile).pipe(
     Effect.map((text) =>
@@ -299,8 +264,6 @@ const make = Effect.gen(function* () {
     }
   })
 
-  // ---- reading runs
-
   const ageMs = Effect.fnUntraced(
     function* (file: string) {
       const info = yield* fs.stat(file)
@@ -315,8 +278,6 @@ const make = Effect.gen(function* () {
     ),
   )
 
-  // Whether `pid` is the supervisor of `attemptDir`, by its command line. When
-  // ps cannot tell, the live PID is trusted.
   const isSupervisorOf = (pid: number, attemptDir: string) =>
     spawner
       .string(ChildProcess.make('ps', ['-o', 'command=', '-p', String(pid)]))
@@ -325,11 +286,6 @@ const make = Effect.gen(function* () {
         Effect.orElseSucceed(() => true),
       )
 
-  // Alive while its supervisor runs. A fresh heartbeat proves the PID is
-  // still the supervisor; after a stale one, such as when the machine slept
-  // or rebooted, ps checks that the PID was not reused. Until the supervisor
-  // writes supervisor.json, the attempt counts as alive for a minute after
-  // its directory was made.
   const isAlive = Effect.fnUntraced(function* (attemptDir: string) {
     const file = path.join(attemptDir, 'supervisor.json')
     const text = yield* readText(file)
@@ -363,8 +319,6 @@ const make = Effect.gen(function* () {
       Effect.catchReason('PlatformError', 'NotFound', () => Effect.succeedNone),
     )
 
-  // None when the run is unknown, or was written by the previous extension,
-  // which kept no attempts.
   const inspect = Effect.fnUntraced(function* (runId: string) {
     const dir = runDir(runId)
     const metaText = yield* readText(path.join(dir, 'meta.json'))
@@ -398,8 +352,6 @@ const make = Effect.gen(function* () {
       ),
     )
 
-  // Continues record the thread ID in meta.json; until then it is only in
-  // the first attempt's output.
   const threadIdOf = (view: RunView) =>
     view.meta.threadId === undefined
       ? fs.stream(path.join(view.dir, 'attempts', '1', 'events.ndjson')).pipe(
@@ -415,17 +367,11 @@ const make = Effect.gen(function* () {
         )
       : Effect.succeedSome(view.meta.threadId)
 
-  // Where the agent reads an attempt's output.
   const outputOf = (view: RunView) => ({
     events: path.join(view.attemptDir, 'events.ndjson'),
     stderr: path.join(view.attemptDir, 'stderr.log'),
   })
 
-  // ---- launching
-
-  // Runs `effect` holding the run's lock; while another call holds it, fails
-  // instead of waiting. Attempt directories are claimed with an exclusive
-  // mkdir, which also stops other pi processes.
   const withRunLock = <A, E, R>(
     runId: string,
     effect: Effect.Effect<A, E, R>,
@@ -482,8 +428,6 @@ const make = Effect.gen(function* () {
       options.prompt,
       { mode: 0o600 },
     )
-    // The supervisor runs under the same runtime as pi. A pi binary compiled
-    // with Bun acts as plain Bun when BUN_BE_BUN is set.
     const env =
       process.versions.bun === undefined
         ? options.env
@@ -505,7 +449,6 @@ const make = Effect.gen(function* () {
         ),
       )
       .pipe(
-        // An unreferenced child keeps running when the scope closes.
         Effect.flatMap((handle) => handle.unref),
         Effect.asVoid,
         Effect.scoped,
@@ -583,8 +526,6 @@ const make = Effect.gen(function* () {
         if (view.meta.threadId === undefined) {
           yield* writeMeta(view.dir, { ...view.meta, threadId })
         }
-        // `amp -ox` archives a thread when it finishes, and amp refuses to
-        // continue an archived thread.
         const unarchived = yield* spawner
           .exitCode(
             ChildProcess.make(
@@ -615,7 +556,6 @@ const make = Effect.gen(function* () {
           env: account.env,
           cwd,
         })
-        // A run continued from another session now belongs to this one too.
         knownDirs.set(runId, view.dir)
         return {
           runId,
@@ -627,8 +567,6 @@ const make = Effect.gen(function* () {
       }),
     )
 
-  // Asks the latest attempt's supervisor to stop amp. Works from any pi
-  // process, and never signals a PID that may have been reused.
   const cancel = Effect.fnUntraced(function* (runId: string) {
     const view = yield* inspectKnown(runId)
     if (view.status !== 'running') {
@@ -656,12 +594,9 @@ const make = Effect.gen(function* () {
     }
   })
 
-  // ---- wakes
-
   const attemptDirOf = (runId: string, attempt: number) =>
     path.join(runDir(runId), 'attempts', String(attempt))
 
-  // The run's latest attempt, unless its ending was already handled.
   const unhandledAttempt = Effect.fnUntraced(function* (runId: string) {
     const attempt = yield* latestAttempt(runDir(runId))
     if (Option.isNone(attempt)) {
@@ -673,8 +608,6 @@ const make = Effect.gen(function* () {
     return handled ? Option.none<number>() : attempt
   })
 
-  // Whether `attempt` ended or is no longer the run's latest. Cheaper than
-  // inspect: it reads no events.
   const isSettled = Effect.fnUntraced(function* (
     runId: string,
     attempt: number,
@@ -688,9 +621,6 @@ const make = Effect.gen(function* () {
     return ended || !(yield* isAlive(attemptDir))
   })
 
-  // The wake for an attempt that ended, unless it is no longer the run's
-  // latest, it was cancelled, or a pi process already handled it. Handling
-  // is claimed atomically, so only one caller gets the wake.
   const claimWake = Effect.fnUntraced(function* (
     runId: string,
     attempt: number,
@@ -713,8 +643,6 @@ const make = Effect.gen(function* () {
     return Option.some<WakeItem>(ended)
   })
 
-  // Cancels this session's running attempts, as pi does when it closes a
-  // session. Supervisors stop amp and record the cancellations.
   const cancelKnown = Effect.forEach(
     knownDirs.keys(),
     (runId) =>

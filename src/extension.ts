@@ -15,8 +15,6 @@ import { Type } from 'typebox'
 import { Runs } from './runs.ts'
 import { Wakes, Watcher } from './watcher.ts'
 
-// Session entry that records a run started in the session, so later
-// sessions and restarts find it.
 const ENTRY_TYPE = 'amp-orb-run'
 const isRunEntry = Schema.is(
   Schema.Struct({ runId: Schema.String, dir: Schema.String }),
@@ -40,7 +38,6 @@ const wakeLine = (item: WakeItem) =>
   `- ${item.runId} attempt ${item.attempt}: ${item.status}${item.error === null ? '' : ` (${item.error})`}\n  output: ${item.events}\n  stderr: ${item.stderr}`
 
 export default function ampOrbExtension(pi: ExtensionAPI): void {
-  // Set while the session closes, so no wake reaches it.
   let closing = false
 
   const deliver = (items: Arr.NonEmptyReadonlyArray<WakeItem>) =>
@@ -65,7 +62,6 @@ export default function ampOrbExtension(pi: ExtensionAPI): void {
     Layer.provide(NodeServices.layer),
   )
 
-  // One runtime per session: it owns the watchers and the wake queue.
   let runtime: ManagedRuntime.ManagedRuntime<Runs | Watcher, unknown> | null =
     null
   const getRuntime = () => {
@@ -106,9 +102,6 @@ export default function ampOrbExtension(pi: ExtensionAPI): void {
     )
   })
 
-  // Closing a session cancels its running attempts, as pi always did. When
-  // pi crashes instead, the attempts keep running and the next session_start
-  // watches them again.
   pi.on('session_shutdown', () => {
     closing = true
     const current = runtime

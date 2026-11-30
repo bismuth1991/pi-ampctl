@@ -27,7 +27,6 @@ export default defineRule({
       context.report({ node, message: MESSAGE })
 
     return {
-      // Object literal keys and destructuring patterns are both `Property`.
       Property(node) {
         if (namesTag(node.key)) {
           report(node.key)

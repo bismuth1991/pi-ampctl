@@ -1,19 +1,4 @@
 // @ts-check
-// Runs one amp attempt detached from pi, so the attempt keeps going and its
-// ending is recorded even when pi crashes or quits.
-//
-// Usage: supervisor.mjs <attemptDir> <amp> [...args]
-//
-// Reads prompt.txt from the attempt directory and writes:
-// - supervisor.json: its PID; its mtime is refreshed as a heartbeat
-// - events.ndjson and stderr.log: amp's stdout and stderr
-// - exit.json: how the attempt ended, written once, atomically
-//
-// Creating a file named `cancel` in the attempt directory, or SIGTERM, stops
-// amp and records the attempt as cancelled.
-//
-// Plain JavaScript because Node refuses to strip TypeScript types under
-// node_modules, where pi installs npm packages.
 import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import * as DateTime from 'effect/DateTime'
@@ -71,7 +56,6 @@ const runAmp = Effect.gen(function* () {
   )
   const [exitCode] = yield* Effect.all(
     [
-      // A signal-terminated amp has no exit code.
       amp.exitCode.pipe(
         Effect.map(Number),
         Effect.orElseSucceed(() => null),
@@ -113,14 +97,10 @@ const program = Effect.gen(function* () {
     mode: 0o600,
   })
   yield* Effect.forkScoped(heartbeat)
-  // The loser is interrupted. Interrupting runAmp closes its scope, which
-  // stops amp's process group: SIGTERM, then SIGKILL a second later.
   const outcome = yield* Effect.raceFirst(runAmp, cancelRequested)
   yield* writeExit(outcome)
 }).pipe(
   Effect.scoped,
-  // SIGTERM interrupts the program: record a cancellation unless the attempt
-  // already ended.
   Effect.onInterrupt(() =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem

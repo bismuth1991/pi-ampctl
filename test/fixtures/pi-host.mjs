@@ -1,16 +1,6 @@
 #!/usr/bin/env node
 // oxlint-disable -- stands in for pi; plain Node on purpose
 // @ts-nocheck
-// Stands in for one pi process with one session. Loads the extension, starts
-// the session with the entries saved in PI_SESSION_FILE, then takes one JSON
-// command per stdin line and prints one JSON message per stdout line:
-//
-//   {"cmd":"call","tool":"amp_orb_start","params":{...}}
-//     -> {"reply":{"isError":false,"details":{...}}}
-//   {"cmd":"quit"} -> runs session_shutdown, replies, then exits like pi
-//
-// Wakes print as {"wake":[...]} whenever they arrive. Killing the process
-// with SIGKILL stands in for pi crashing.
 import fs from 'node:fs'
 import readline from 'node:readline'
 

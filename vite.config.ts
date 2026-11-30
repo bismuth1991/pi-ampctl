@@ -45,7 +45,7 @@ export default defineConfig({
       denyWarnings: true,
     },
     extends: [
-      EffectTsgo.effectNative, //
+      EffectTsgo.effectNative,
       EffectTsgo.recommended,
       EffectTsgo.style,
     ],
@@ -60,7 +60,6 @@ export default defineConfig({
       'now/no-manual-effect-runtime-in-tests': 'error',
       'now/no-manual-tag': 'error',
 
-      // Effect Tsgo
       'effecttsgo/lazy-effect': 'off',
       'effecttsgo/missing-pipeable-signature': 'off',
       'effecttsgo/unstable-api-usage': 'off',
@@ -77,12 +76,10 @@ export default defineConfig({
       'import/no-self-import': 'error',
       'import/no-empty-named-blocks': 'error',
 
-      // TypeScript cleanup
       'typescript/no-unnecessary-type-assertion': 'error',
       'typescript/no-unnecessary-type-constraint': 'error',
       'typescript/no-useless-empty-export': 'error',
 
-      // Code quality
       'curly': 'error',
       'eslint/no-console': 'error',
       'eslint/no-var': 'error',
@@ -91,7 +88,6 @@ export default defineConfig({
       'eslint/no-useless-concat': 'error',
       'oxc/misrefactored-assign-op': 'error',
 
-      // Unicorn
       'unicorn/prefer-array-flat-map': 'error',
       'unicorn/no-accessor-recursion': 'error',
       'typescript/array-type': [
@@ -109,7 +105,6 @@ export default defineConfig({
         },
       ],
 
-      // Misc.
       'no-underscore-dangle': 'off',
       'eslint/no-shadow': 'off',
       'typescript/no-unsafe-type-assertion': 'off',

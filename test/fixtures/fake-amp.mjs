@@ -1,12 +1,6 @@
 #!/usr/bin/env node
 // oxlint-disable -- stands in for the amp CLI; plain Node on purpose
 // @ts-nocheck
-// Stands in for `amp ... --stream-json`. Prints a session line at once, then
-// waits until the test creates `release-<pid>` in FAKE_AMP_DIR before it
-// prints a result and exits 0. SIGTERM makes it exit 143 without a result.
-// `alive-<pid>` exists while it runs. Like amp, it archives the thread when
-// it finishes and refuses to continue an archived thread until
-// `threads archive <id> --unarchive`.
 import fs from 'node:fs'
 import path from 'node:path'
 

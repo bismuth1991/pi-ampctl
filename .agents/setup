@@ -3,8 +3,6 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-# Oxlint's JS-plugin allocator reserves 4 GiB of virtual memory per thread,
-# which the kernel's default heuristic overcommit refuses on small orbs.
 echo "==> Allowing memory overcommit for oxlint"
 .agents/resume
 

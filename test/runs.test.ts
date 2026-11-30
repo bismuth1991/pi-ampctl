@@ -1,11 +1,5 @@
 import type * as Scope from 'effect/Scope'
 
-/**
- * Runs survive pi: each test drives real pi stand-ins (fixtures/pi-host.mjs)
- * that load the extension, with fixtures/fake-amp.mjs as the amp CLI, and
- * kills or quits them between steps. A crash is SIGKILL, so no shutdown
- * handler runs.
- */
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import { assert, describe, it } from '@effect/vitest'
 import * as Arr from 'effect/Array'
@@ -60,14 +54,11 @@ const waitUntil = <E, R>(check: Effect.Effect<boolean, E, R>) =>
     Effect.timeout(Duration.seconds(15)),
   )
 
-// What the agent reads with jq.
 const readOutput = Effect.fnUntraced(function* (file: string) {
   const fs = yield* FileSystem.FileSystem
   return yield* fs.readFileString(file)
 })
 
-// A temporary home for one test: state, fake amp control files and the pi
-// session file. Every amp and supervisor left running is killed at the end.
 const makeWorld = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
   const root = yield* fs.makeTempDirectoryScoped()
@@ -81,7 +72,6 @@ const makeWorld = Effect.gen(function* () {
     PI_SESSION_FILE: `${root}/session.json`,
   }
 
-  // PIDs of the fake amps running now.
   const amps = fs
     .readDirectory(ampDir)
     .pipe(
@@ -132,8 +122,6 @@ const makeWorld = Effect.gen(function* () {
 })
 type World = Effect.Success<typeof makeWorld>
 
-// Starts a pi stand-in for one of the world's sessions and waits until the
-// session started.
 const openPi = Effect.fnUntraced(function* (world: World, session = 'main') {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
   const input = yield* Queue.unbounded<Uint8Array>()
@@ -184,7 +172,6 @@ const openPi = Effect.fnUntraced(function* (world: World, session = 'main') {
   } as const
 })
 
-// Live time and real processes, so no TestClock.
 const live = <A, E>(
   effect: Effect.Effect<A, E, NodeServices.NodeServices | Scope.Scope>,
 ) =>
@@ -278,8 +265,6 @@ describe('runs across pi restarts', () => {
       yield* waitUntil(Effect.map(first.wakes, Arr.isReadonlyArrayNonEmpty))
       yield* first.quit
 
-      // Crashing the other session leaves its continue running; reopening
-      // that session watches it again.
       const other = yield* openPi(world, 'other')
       yield* other.call('amp_orb_continue', { runId, prompt: 'go on' })
       const [two] = yield* world.waitForAmps(1)
@@ -293,7 +278,6 @@ describe('runs across pi restarts', () => {
         [[runId, 2]],
       )
 
-      // Quitting it cancels its next continue.
       yield* reopened.call('amp_orb_continue', { runId, prompt: 'more' })
       yield* world.waitForAmps(1)
       yield* reopened.quit
@@ -335,9 +319,6 @@ describe('runs across pi restarts', () => {
   )
 })
 
-// A wake waits 250 ms in the watcher's queue before it is claimed, so a
-// continue can replace its attempt in between. Through a real pi that window
-// is too narrow to hit reliably, so this drives the claim directly.
 describe('wakes', () => {
   it.live('never claims a wake for an attempt that a continue replaced', () =>
     Effect.gen(function* () {
@@ -348,7 +329,6 @@ describe('wakes', () => {
           ConfigProvider.fromUnknown(world.env),
         ),
       )
-      // fake amp keeps its control files in its working directory.
       const { runId } = yield* runs.start({ prompt: 'first' }, world.ampDir)
       const [first] = yield* world.waitForAmps(1)
       yield* world.release(first ?? 0)

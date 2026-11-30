@@ -15,7 +15,6 @@ import { Runs } from './runs.ts'
 const POLL = Duration.millis(500)
 const COALESCE = Duration.millis(250)
 
-// Tells the agent that runs finished.
 export class Wakes extends Context.Service<
   Wakes,
   {
@@ -30,11 +29,6 @@ interface Ended {
   readonly attempt: number
 }
 
-// Watches this session's runs until their latest attempt ends, then wakes
-// the agent. Endings that arrive within 250 ms share one wake. Each ending is
-// checked again when the wake goes out, so an attempt that a continue
-// replaced in the meantime does not wake anyone. Closing the scope stops
-// watching and drops wakes not yet sent.
 const make = Effect.gen(function* () {
   const runs = yield* Runs
   const wakes = yield* Wakes
@@ -59,13 +53,11 @@ const make = Effect.gen(function* () {
     }
   }).pipe(Effect.forever, Effect.forkScoped)
 
-  // Watching a run's new attempt replaces the watcher of its previous one.
   const watch = (runId: string, attempt: number) =>
     FiberMap.run(
       watchers,
       runId,
       runs.isSettled(runId, attempt).pipe(
-        // A failed check counts as not settled; the next one may succeed.
         Effect.orElseSucceed(() => false),
         Effect.repeat({
           schedule: Schedule.spaced(POLL),
@@ -76,8 +68,6 @@ const make = Effect.gen(function* () {
       ),
     ).pipe(Effect.asVoid)
 
-  // Watches each run of this session whose latest attempt is still running
-  // or ended without anyone handling it, such as while pi was down.
   const adopt = Effect.forEach(
     runs.knownDirs.keys(),
     (runId) =>
